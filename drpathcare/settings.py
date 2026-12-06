@@ -23,8 +23,8 @@ load_dotenv()
 #all env variables
 AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID")
 AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
-AWS_STORAGE_BUCKET_NAME = "drpathcare-prod"
-AWS_S3_REGION_NAME = "ap-south-1"
+AWS_STORAGE_BUCKET_NAME = os.getenv("AWS_STORAGE_BUCKET_NAME")
+AWS_S3_REGION_NAME = os.getenv("AWS_DEFAULT_REGION")
 AWS_S3_SIGNATURE_VERSION = "s3v4"
 AWS_S3_ADDRESSING_STYLE = "path"
 
@@ -79,8 +79,8 @@ EMAIL_PORT = 465                            # TLS port (or 465 for SSL)
 EMAIL_USE_TLS = False                        # Use TLS for port 587
 EMAIL_USE_SSL = True                       # Set to True if using port 465
 
-EMAIL_HOST_USER = "service@drpathcare.com"     # Your GoDaddy email
-EMAIL_HOST_PASSWORD = "***REMOVED-OLD-EMAIL-PASSWORD***" # Your GoDaddy email password
+EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER")
+EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD")
 DEFAULT_FROM_EMAIL = EMAIL_HOST_USER
 
 
@@ -92,7 +92,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = '***REMOVED-OLD-SECRET-KEY***'
+SECRET_KEY = os.getenv("SECRET_KEY")
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
