@@ -5,11 +5,33 @@ from bookings.models.booking_tracker import BookingActionTracker
 from bookings.serializers import BookingFastListSerializer
 from django.conf import settings
 from datetime import datetime
-from django.db.models import Count, Prefetch, Q
+from django.db.models import Count, Exists, IntegerField, OuterRef, Prefetch, Q, Subquery
+from django.db.models.functions import Coalesce
 from django.utils.timezone import make_aware
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from bookings.utils.export import generate_booking_excel_and_email
+from bookings.utils.staff_scope import resolve_staff_scope
+
+def _assigned_to(user_ids):
+    """Bookings assigned to any of `user_ids`, as an id subquery (no JOIN, so no DISTINCT needed)."""
+    return Booking.objects.filter(assigned_users__in=user_ids).values("id")
+
+
+def _related_count(related_name):
+    """Per-row COUNT of a reverse FK as a correlated subquery — evaluated only for
+    the rows on the page, instead of JOIN + GROUP BY over every booking."""
+    field = Booking._meta.get_field(related_name)
+    model, fk = field.related_model, field.field.name
+    sub = (
+        model.objects.filter(**{fk: OuterRef("pk")})
+        .order_by()
+        .values(fk)
+        .annotate(c=Count("pk"))
+        .values("c")[:1]
+    )
+    return Coalesce(Subquery(sub, output_field=IntegerField()), 0)
+
 
 class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
     """
@@ -72,9 +94,19 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
         # ----------------------------------
         # print(assigned_ids)
         if assigned_ids:
-            qs = qs.filter(
-                assigned_users__in=assigned_ids
-            ).distinct()
+            qs = qs.filter(id__in=_assigned_to(assigned_ids))
+
+        # ----------------------------------
+        # Staff filter (optional): staff_id + scope (self | team)
+        # Same rules as the CRM dashboard: 400 on bad params, 403 when
+        # staff_id is outside the requester's visible tree. Without
+        # staff_id/scope the list behaves exactly as before.
+        # ----------------------------------
+        params = self.request.query_params
+        if params.get("staff_id") or params.get("scope"):
+            staff_scope = resolve_staff_scope(user, params, default_to_viewer_team=False)
+            if staff_scope.user_ids is not None:
+                qs = qs.filter(id__in=_assigned_to(staff_scope.user_ids))
 
         # ----------------------------------
         # Incentive filter
@@ -83,10 +115,10 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
             incentive = incentive.lower()
 
             if incentive == "true":
-                qs = qs.filter(incentives__isnull=True)
+                qs = qs.filter(~Exists(Booking.incentives.field.model.objects.filter(booking=OuterRef("pk"))))
 
             elif incentive == "false":
-                qs = qs.filter(incentives__isnull=False)
+                qs = qs.filter(Exists(Booking.incentives.field.model.objects.filter(booking=OuterRef("pk"))))
 
         
         # ----------------------------------
@@ -113,7 +145,8 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
         # the existing payment_count/document_count.
         return (
             qs
-            .distinct()  # REQUIRED because of M2M + joins
+            # No .distinct(): every filter above is an id subquery / EXISTS, so
+            # rows can't repeat, and ORDER BY created_at LIMIT n can use the index.
             .select_related("user", "address", "address__location")
             .prefetch_related(
                 "assigned_users__role",
@@ -124,9 +157,9 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
                 ),
             )
             .annotate(
-                payment_count=Count("payments", distinct=True),
-                document_count=Count("documents", distinct=True),
-                total_tests=Count("items", distinct=True),
+                payment_count=_related_count("payments"),
+                document_count=_related_count("documents"),
+                total_tests=_related_count("items"),
             )
             .order_by("-created_at")
         )

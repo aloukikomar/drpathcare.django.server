@@ -1,13 +1,52 @@
 import threading
 import logging
+from contextlib import contextmanager
 from django.db.models.signals import pre_save, post_save
 from django.dispatch import receiver
 from django.utils import timezone
-from django.db import transaction
+from django.db import connection, transaction
 from .models import Booking
 from notifications.utils.booking_notifications import send_booking_notifications
 
 logger = logging.getLogger(__name__)
+
+# ------------------------------------------------------------
+# Post-commit dispatch: normally one background thread per saved booking.
+# Inside `collect_booking_notifications()` (used by bulk actions) the work is
+# queued instead and run sequentially in ONE background thread when the block
+# ends, so a 100-booking bulk update doesn't open ~100 DB connections and
+# fire ~100 SMS/email/WhatsApp calls concurrently.
+# ------------------------------------------------------------
+_collector = threading.local()
+
+
+def _dispatch_after_commit(fn):
+    queue = getattr(_collector, "queue", None)
+    if queue is not None:
+        queue.append(fn)
+    else:
+        threading.Thread(target=fn, daemon=True).start()
+
+
+def _run_sequentially(queue):
+    try:
+        for fn in queue:
+            fn()  # each callback catches and logs its own errors
+    finally:
+        connection.close()
+
+
+@contextmanager
+def collect_booking_notifications():
+    previous = getattr(_collector, "queue", None)
+    _collector.queue = []
+    try:
+        yield
+    finally:
+        queue = _collector.queue
+        _collector.queue = previous
+        if queue:
+            threading.Thread(target=_run_sequentially, args=(queue,), daemon=True).start()
 
 # ============================================================
 # 🔹 Generate human-readable booking ref_id
@@ -133,4 +172,4 @@ def post_save_booking_handler(sender, instance: Booking, created, **kwargs):
             logger.error(f"[Booking Signal] Error processing {instance.id}: {e}")
 
     # Run after commit, async (so no blocking)
-    transaction.on_commit(lambda: threading.Thread(target=_process_after_commit, daemon=True).start())
+    transaction.on_commit(lambda: _dispatch_after_commit(_process_after_commit))

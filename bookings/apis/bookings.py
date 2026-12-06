@@ -14,40 +14,25 @@ from bookings.utils.calculations import get_booking_calculations
 from payments.utils import create_payment_link
 from payments.models import BookingPayment
 from bookings.utils.s3_utils import upload_to_s3 
-from bookings.utils.invoice import generate_invoice_pdf
 from users.models import User
 from django.db.models import Count, Q
-from notifications.utils.push_service import send_expo_push_notification # Ensure this matches your util filename
+
+from bookings.services.booking_actions import (
+    apply_update_agent,
+    apply_update_status,
+    enforce_workflow,
+    log_booking_action,
+)
+from bookings.services.bulk_actions import (
+    BulkActionRequestSerializer,
+    BulkOptionsRequestSerializer,
+    build_bulk_options,
+    run_bulk_action,
+)
+from rest_framework.exceptions import PermissionDenied
 
 logger = logging.getLogger(__name__)
 
-
-def build_verification_notes(booking):
-    lines = ["Following are booked items at the time of verification:\n"]
-
-    for item in booking.items.select_related(
-        "lab_test", "profile", "package", "patient"
-    ):
-        # resolve product name
-        if item.lab_test:
-            product_name = item.lab_test.name
-        elif item.profile:
-            product_name = item.profile.name
-        elif item.package:
-            product_name = item.package.name
-        else:
-            product_name = "Unknown Item"
-
-        patient_name = (
-            item.patient.first_name + " " + item.patient.last_name if item.patient else "Unknown Patient"
-        )
-
-        lines.append(f"- {product_name} — {patient_name}")
-
-    lines.append("\n")
-    lines.append(f"Final booking amount: ₹{booking.final_amount}")
-
-    return "\n".join(lines)
 
 class BookingViewSet(viewsets.ModelViewSet):
     queryset = Booking.objects.all().select_related("user", "address", "coupon").prefetch_related("items")
@@ -154,66 +139,22 @@ class BookingViewSet(viewsets.ModelViewSet):
         new_status = data.get("status")
         new_agent_id = data.get("assigned_users")
 
-        # === 1️⃣ Update Status ===
+        # Workflow rules enforced server-side (Admin bypasses).
+        agent_ids = new_agent_id if isinstance(new_agent_id, (list, tuple)) else (
+            [new_agent_id] if new_agent_id not in (None, "") else None
+        )
+        try:
+            enforce_workflow(self.request.user, booking, action_type, new_status=new_status, agent_ids=agent_ids)
+        except (TypeError, ValueError):
+            raise ValidationError({"assigned_users": "Invalid agent ID"})
+
+        # === 1️⃣ Update Status === (shared with bulk-action)
         if action_type == "update_status":
-            if not new_status:
-                raise ValidationError({"status": "Status is required for this action."})
-            booking.status = new_status
+            apply_update_status(booking, new_status)
 
-            if new_status == "sample_collected":
-                try:
-                    generate_invoice_pdf(booking.id)
-                except Exception:
-                    logger.exception("Failed to generate invoice PDF for booking %s", booking.id)
-            
-            # ✅ SPECIAL CASE: VERIFIED
-            if new_status == "verified" and booking.initial_amount:
-                booking.initial_amount = booking.final_amount
-
-                # 📝 Create verification snapshot
-                verification_notes = build_verification_notes(booking)
-
-                BookingActionTracker.objects.create(
-                    booking=booking,
-                    user=None,  # explicitly no user
-                    action="add_remark",
-                    notes=verification_notes,
-                )
-
-                # booking.save(update_fields=["initial_amount"])
-            booking.save()
-
+        # === 2️⃣ Update Agent === (shared with bulk-action)
         elif action_type == "update_agent":
-            if not new_agent_id:
-                raise ValidationError({"assigned_users": "Agent ID is required."})
-
-            try:
-                agents = User.objects.filter(id__in=new_agent_id)
-            except User.DoesNotExist:
-                raise ValidationError({"assigned_users": "Invalid agent ID"})
-
-            # Existing assigned users
-            assigned_users = booking.assigned_users.select_related("role").all()
-
-
-            # Replace existing assigned users with this agent
-            for user in agents:
-                role_id = user.role.id 
-                to_remove = booking.assigned_users.filter(role_id=role_id)
-                if to_remove.exists():
-                    booking.assigned_users.remove(*to_remove)
-                booking.assigned_users.add(user.id)
-                
-                if user.role.name in ['Phlebo','Root Manager','Health Manager','Dietitian']:
-                    booking.status = user.role.name.lower().replace(" ","_")
-                    booking.save(update_fields=["status"])
-                    if user.role.name in ['Phlebo']:
-                        send_expo_push_notification(
-                            user_ids=[user.id],
-                            title="Boking Assigned",
-                            body="Booking Ref: "+ str(booking.ref_id) + " Assigned.",
-                        )
-
+            apply_update_agent(booking, new_agent_id)
 
         # === 3️⃣ Payment Update ===
         elif action_type == "update_payment":
@@ -380,21 +321,45 @@ class BookingViewSet(viewsets.ModelViewSet):
 
         # 🚫 Removed redundant booking.save()
 
-        # --- Tracker logging ---
-        action = action_type or "update"
-        if booking.status != old_status:
-            action = "status_change"
-        elif booking.payment_status != old_payment_status:
-            action = "payment_update"
-        elif booking.assigned_users != old_agent:
-            action = "agent_change"
-
-        BookingActionTracker.objects.create(
-            booking=booking,
-            user=self.request.user if self.request.user.is_authenticated else None,
-            action=action,
-            notes=remarks or f"{action.replace('_', ' ').title()} performed.",
+        # --- Tracker logging --- (shared with bulk-action)
+        log_booking_action(
+            booking,
+            self.request.user,
+            action_type,
+            remarks,
+            old_status,
+            old_payment_status,
+            old_agent,
         )
+
+
+    # ------------------------------------------------------------------
+    # Bulk actions (CRM Bookings page). detail=False routes are registered
+    # before the <pk> detail route, so these are not swallowed by it.
+    # ------------------------------------------------------------------
+    def _require_staff(self, request):
+        if not getattr(request.user, "role", None):
+            raise PermissionDenied("Bulk actions are available to staff only.")
+
+    @action(detail=False, methods=["post"], url_path="bulk-action/options")
+    def bulk_action_options(self, request):
+        """POST {"booking_ids": [...]} -> eligible actions / target statuses with counts."""
+        self._require_staff(request)
+        ser = BulkOptionsRequestSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        return Response(build_bulk_options(request.user, ser.validated_data["booking_ids"]))
+
+    @action(detail=False, methods=["post"], url_path="bulk-action")
+    def bulk_action(self, request):
+        """
+        POST {"booking_ids", "action", "status", "agent_id", "remarks", "preview"}.
+        preview=true (default) writes nothing; preview=false re-validates and
+        applies each eligible booking in its own savepoint.
+        """
+        self._require_staff(request)
+        ser = BulkActionRequestSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        return Response(run_bulk_action(request.user, ser.validated_data))
 
 
 class BookingItemViewSet(viewsets.ModelViewSet):

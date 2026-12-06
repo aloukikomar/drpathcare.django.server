@@ -34,3 +34,40 @@ def should_mask_mobile_for(request, target_user):
         return False
 
     return True
+
+
+def filter_assignable_staff(qs, requester):
+    """
+    Narrow a User queryset to the staff `requester` may pick as a booking
+    agent. Extracted unchanged from UserViewSet.get_queryset (?staff=1):
+
+      Admin            -> all staff (role not null)
+      Verifier         -> Root Managers
+      Report Uploader  -> Health Managers
+      Health Manager   -> Dietitians
+      anyone else      -> requester.get_assigned_users (self + team);
+                          a view_all role other than Admin/Verifier gets
+                          None from get_assigned_users -> empty list.
+
+    Does not filter is_active; callers decide (assignable_staff_queryset does).
+    """
+    qs = qs.filter(role__isnull=False)
+    role = getattr(requester, "role", None)
+    role_name = role.name if role else None
+    if requester and role_name != 'Admin':
+        if role_name == 'Verifier':
+            qs = qs.filter(role__name='Root Manager')
+        elif role_name == 'Report Uploader':
+            qs = qs.filter(role__name='Health Manager')
+        elif role_name == 'Health Manager':
+            qs = qs.filter(role__name='Dietitian')
+        else:
+            user_list = requester.get_assigned_users if requester.get_assigned_users else []
+            qs = qs.filter(id__in=user_list)
+    return qs
+
+
+def assignable_staff_queryset(requester):
+    """Active staff `requester` may assign to a booking (same as GET /api/crm/users/?staff=1)."""
+    from users.models import User
+    return filter_assignable_staff(User.objects.filter(is_active=True), requester)
