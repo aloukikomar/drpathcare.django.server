@@ -19,7 +19,6 @@ python-dotenv==1.1.1
 pytz==2025.2
 razorpay==2.0.0
 requests==2.32.5
-rest-framework-simplejwt==0.0.2
 s3transfer==0.14.0
 six==1.17.0
 sqlparse==0.5.3
