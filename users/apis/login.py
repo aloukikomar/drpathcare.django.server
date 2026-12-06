@@ -5,6 +5,7 @@ from django.contrib.auth import get_user_model
 from users.models import OTP
 from users.serializers import SendOTPSerializer, VerifyOTPSerializer
 from users.throttles import OTPSendThrottle, OTPVerifyThrottle, MPINVerifyThrottle
+from drpathcare.throttles import LoginIPThrottle
 import secrets
 from rest_framework_simplejwt.tokens import RefreshToken
 from notifications.utils import send_sms_from_template
@@ -19,7 +20,7 @@ User = get_user_model()
 CRM_ROLES = ["Admin", "Staff", "Manager","Agent"]  # update as per your role model
 class SendOTPView(APIView):
     permission_classes = []
-    throttle_classes = [OTPSendThrottle]
+    throttle_classes = [OTPSendThrottle, LoginIPThrottle]
 
     def post(self, request):
         """
@@ -78,7 +79,7 @@ class SendOTPView(APIView):
 # -----------------------------
 class VerifyOTPView(APIView):
     permission_classes = []
-    throttle_classes = [OTPVerifyThrottle]
+    throttle_classes = [OTPVerifyThrottle, LoginIPThrottle]
 
     def post(self, request):
         from users.serializers import VerifyOTPSerializer  # import here to avoid circular import
@@ -140,7 +141,7 @@ class VerifyCustomerOTPView(APIView):
     """
 
     permission_classes = []
-    throttle_classes = [OTPVerifyThrottle]
+    throttle_classes = [OTPVerifyThrottle, LoginIPThrottle]
 
     def post(self, request):
         from users.serializers import VerifyOTPSerializer
@@ -214,7 +215,7 @@ class VerifyCustomerOTPView(APIView):
 # -----------------------------
 class VerifyMPINView(APIView):
     permission_classes = []
-    throttle_classes = [MPINVerifyThrottle]
+    throttle_classes = [MPINVerifyThrottle, LoginIPThrottle]
 
     def post(self, request):
         from users.serializers import VerifyMPINSerializer

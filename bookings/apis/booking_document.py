@@ -3,7 +3,7 @@ from rest_framework import viewsets,permissions
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.exceptions import ValidationError
 from bookings.models import BookingDocument
-from bookings.serializers import BookingDocumentSerializer
+from bookings.serializers import BookingDocumentSerializer, PatientBookingDocumentSerializer
 from bookings.utils.s3_utils import upload_to_s3
 
 class BookingDocumentViewSet(viewsets.ModelViewSet):
@@ -41,7 +41,8 @@ class ClientBookingDocumentViewSet(viewsets.ReadOnlyModelViewSet):
     - GET /api/client/booking-documents/<id>/     → retrieve single document
     """
 
-    serializer_class = BookingDocumentSerializer
+    # Patient-facing: hides which staff member uploaded each file.
+    serializer_class = PatientBookingDocumentSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):

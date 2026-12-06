@@ -16,7 +16,9 @@ from django.utils.timezone import make_aware
 
 
 class NotificationViewSet(viewsets.ModelViewSet):
-    queryset = Notification.objects.all()
+    # select_related: the serializer reads recipient.mobile / recipient.email
+    # on every row (was one extra query per row).
+    queryset = Notification.objects.select_related("recipient")
     serializer_class = NotificationSerializer
     permission_classes = [IsAuthenticated]
     pagination_class = StandardResultsSetPagination
@@ -71,11 +73,18 @@ class EnquiryViewSet(viewsets.ModelViewSet):
     queryset = Enquiry.objects.all().order_by("-created_at")
     serializer_class = EnquirySerializer
     pagination_class = StandardResultsSetPagination
-    permission_classes = [AllowAny]
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = [
         "name","mobile"
     ]
+
+    def get_permissions(self):
+        # Only creating is public (website "Get a callback" / footer forms).
+        # Listing, viewing, editing and deleting need a logged-in user
+        # (get_queryset then limits it to CRM staff).
+        if self.action == "create":
+            return [AllowAny()]
+        return [IsAuthenticated()]
     ordering_fields = ["id","name","created_at"]
 
     def get_queryset(self):
@@ -85,7 +94,8 @@ class EnquiryViewSet(viewsets.ModelViewSet):
         if not user.role:
             return Enquiry.objects.none()
 
-        qs = Enquiry.objects.all().order_by("-created_at")
+        # serializer reads agent + agent.role on every row
+        qs = Enquiry.objects.select_related("agent__role", "user").order_by("-created_at")
         if user.role.name != 'Admin':
             qs = qs.filter(agent = user)
 

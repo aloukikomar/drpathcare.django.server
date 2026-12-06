@@ -339,6 +339,31 @@ class CartSerializer(serializers.ModelSerializer):
 
 
 
+class PatientBookingDocumentSerializer(serializers.ModelSerializer):
+    """
+    Booking documents as shown to the patient (website "My Reports").
+    Same fields the website reads, but never exposes which staff member
+    uploaded the file (no staff user id / name / email).
+    """
+    file_url = PresignedFileURLField()
+    booking_code = serializers.SerializerMethodField()
+    uploaded_by_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = BookingDocument
+        fields = [
+            "id", "booking", "booking_code", "name", "description",
+            "file_url", "doc_type", "uploaded_by_name", "created_at",
+        ]
+        read_only_fields = fields
+
+    def get_booking_code(self, obj):
+        return getattr(obj.booking, "ref_id", None) or str(obj.booking_id)
+
+    def get_uploaded_by_name(self, obj):
+        return "DrPathCare"
+
+
 class BookingDocumentSerializer(serializers.ModelSerializer):
     file_url = PresignedFileURLField()
     uploaded_by_name = serializers.SerializerMethodField()
@@ -387,6 +412,7 @@ class BookingDocumentSerializer(serializers.ModelSerializer):
 class BookingActionTrackerListSerializer(serializers.ModelSerializer):
     booking_ref = serializers.CharField(source="booking.ref_id", read_only=True)
     user_str = serializers.SerializerMethodField()
+    user_role = serializers.CharField(source="user.role.name", read_only=True, default=None)
 
     class Meta:
         model = BookingActionTracker
@@ -395,6 +421,7 @@ class BookingActionTrackerListSerializer(serializers.ModelSerializer):
             "booking",
             "booking_ref",
             "user_str",
+            "user_role",
             "action",
             "notes",
             "created_at",

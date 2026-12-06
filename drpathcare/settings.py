@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 """
 
 from pathlib import Path
+import tempfile
 import os
 from dotenv import load_dotenv
 import certifi
@@ -277,11 +278,37 @@ REST_FRAMEWORK = {
     ),
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 10,  # default items per page
+    # Rate limiting for every API (see drpathcare/throttles.py): logged-in
+    # users are counted per account, anonymous callers per IP.
+    "DEFAULT_THROTTLE_CLASSES": (
+        "drpathcare.throttles.UserBurstThrottle",
+        "drpathcare.throttles.UserSustainedThrottle",
+        "drpathcare.throttles.AnonBurstThrottle",
+        "drpathcare.throttles.AnonSustainedThrottle",
+    ),
     "DEFAULT_THROTTLE_RATES": {
+        "user_burst": "180/min",
+        "user_sustained": "5000/hour",
+        "anon_burst": "120/min",
+        "anon_sustained": "2000/hour",
+        "login_ip": "60/min",
         "otp_send": "3/hour",
         "otp_verify": "10/hour",
         "mpin_verify": "10/hour",
     },
+}
+
+# Rate-limit counters must be shared by all worker processes on the server
+# (the default in-memory cache is per process, which multiplies every limit
+# by the worker count). A file-based cache needs no extra infrastructure.
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.filebased.FileBasedCache",
+        "LOCATION": os.getenv(
+            "CACHE_DIR", os.path.join(tempfile.gettempdir(), "drpathcare_cache")
+        ),
+        "OPTIONS": {"MAX_ENTRIES": 20000},
+    }
 }
 
 # ==== STATIC FILES ====
