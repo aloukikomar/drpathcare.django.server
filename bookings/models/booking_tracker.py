@@ -24,6 +24,10 @@ class BookingActionTracker(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        indexes = [
+            # Recent Activity (dashboard) lists the newest actions across all bookings.
+            models.Index(fields=["-created_at"], name="bat_created_at_desc_idx"),
+        ]
 
     def __str__(self):
         uname = self.user.email if self.user else "system"

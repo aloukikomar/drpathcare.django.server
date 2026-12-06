@@ -9,7 +9,8 @@ from io import TextIOWrapper
 from rest_framework import filters 
 
 class AddressViewSet(viewsets.ModelViewSet):
-    queryset = Address.objects.all()
+    # serializer reads location.* and user.* on every row
+    queryset = Address.objects.select_related("user__role", "location")
     serializer_class = AddressSerializer
     permission_classes = [permissions.IsAuthenticated]
     pagination_class = StandardResultsSetPagination

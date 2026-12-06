@@ -34,6 +34,10 @@ class Notification(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        indexes = [
+            # The CRM list always sorts by newest first (160k+ rows).
+            models.Index(fields=["-created_at"], name="notif_created_at_desc_idx"),
+        ]
 
     def __str__(self):
         return f"{self.notification_type} to {self.recipient} ({self.status})"

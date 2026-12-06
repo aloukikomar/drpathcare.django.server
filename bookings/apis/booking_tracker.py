@@ -22,7 +22,7 @@ class BookingActionTrackerCRMViewSet(viewsets.ReadOnlyModelViewSet):
       (403 if outside the viewer's visible set, 400 on bad params)
     - legacy user=<id>: actions by exactly that user (403 if not visible)
     """
-    queryset = BookingActionTracker.objects.select_related("booking", "user")
+    queryset = BookingActionTracker.objects.select_related("booking", "user", "user__role")
     serializer_class = BookingActionTrackerListSerializer
     permission_classes = [permissions.IsAuthenticated]
     pagination_class = StandardResultsSetPagination

@@ -5,7 +5,8 @@ from drpathcare.pagination import StandardResultsSetPagination
 
 
 class PatientViewSet(viewsets.ModelViewSet):
-    queryset = Patient.objects.all()
+    # serializer reads user.* on every row
+    queryset = Patient.objects.select_related("user")
     serializer_class = PatientSerializer
     permission_classes = [permissions.IsAuthenticated]
     pagination_class = StandardResultsSetPagination

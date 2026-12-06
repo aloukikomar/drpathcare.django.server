@@ -8,7 +8,7 @@ import pandas as pd
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework import filters 
-from django.db.models import Q
+from django.db.models import Q, Prefetch
 from rest_framework.decorators import api_view, permission_classes, authentication_classes
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.views import APIView
@@ -16,6 +16,21 @@ from openpyxl import load_workbook
 from decimal import Decimal
 
 
+
+
+# Querysets that pre-load what the serializers read (category, image, nested
+# tests + their category) — avoids one query per row / per nested test — and
+# order by id so pagination is stable (no repeated/skipped rows between pages).
+def labtest_qs():
+    return LabTest.objects.select_related("category").order_by("id")
+
+
+def _with_tests(model):
+    return (
+        model.objects.select_related("category", "image")
+        .prefetch_related(Prefetch("tests", queryset=LabTest.objects.select_related("category")))
+        .order_by("id")
+    )
 
 
 class BaseLabViewSet(viewsets.GenericViewSet):
@@ -40,7 +55,7 @@ class BaseLabViewSet(viewsets.GenericViewSet):
 
 # CRM = Full CRUD
 class LabTestCRMViewSet(BaseLabViewSet, viewsets.ModelViewSet):
-    queryset = LabTest.objects.all()
+    queryset = labtest_qs()
     serializer_class = LabTestSerializer
 
     @action(detail=False, methods=["post"], url_path="bulk-upload")
@@ -92,12 +107,12 @@ class LabTestCRMViewSet(BaseLabViewSet, viewsets.ModelViewSet):
 
 
 class ProfileCRMViewSet(BaseLabViewSet, viewsets.ModelViewSet):
-    queryset = Profile.objects.all()
+    queryset = _with_tests(Profile)
     serializer_class = ProfileSerializer
 
 
 class PackageCRMViewSet(BaseLabViewSet, viewsets.ModelViewSet):
-    queryset = Package.objects.all()
+    queryset = _with_tests(Package)
     serializer_class = PackageSerializer
 
 class LabCategoryCRMViewSet(BaseLabViewSet, viewsets.ModelViewSet):
@@ -113,20 +128,20 @@ class LabCategoryClientViewSet(BaseLabViewSet, mixins.ListModelMixin, mixins.Ret
     
 
 class LabTestClientViewSet(BaseLabViewSet, mixins.ListModelMixin, mixins.RetrieveModelMixin):
-    queryset = LabTest.objects.all()
+    queryset = labtest_qs()
     serializer_class = LabTestSerializer
     permission_classes = [AllowAny]
     search_fields = ["name"]
 
 
 class ProfileClientViewSet(BaseLabViewSet, mixins.ListModelMixin, mixins.RetrieveModelMixin):
-    queryset = Profile.objects.all()
+    queryset = _with_tests(Profile)
     serializer_class = ProfileSerializer
     permission_classes = [AllowAny]
 
 
 class PackageClientViewSet(BaseLabViewSet, mixins.ListModelMixin, mixins.RetrieveModelMixin):
-    queryset = Package.objects.all()
+    queryset = _with_tests(Package)
     serializer_class = PackageSerializer
     permission_classes = [AllowAny]
     search_fields = ["name"]
