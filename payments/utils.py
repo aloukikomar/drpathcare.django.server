@@ -92,7 +92,7 @@ def refresh_booking_payment_status(payment: BookingPayment) -> BookingPayment:
         # 4️⃣ If Razorpay returned payment IDs, capture first one
         payments_list = payment_link.get("payments", [])
         if payments_list:
-            payment.transaction_id = payments_list[0].get("id")
+            payment.gateway_payment_id = payments_list[0].get("id")
 
         payment.remarks = f"Status refreshed from Razorpay: {payment_link.get('status')}"
         payment.save()

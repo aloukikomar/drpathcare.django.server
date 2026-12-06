@@ -5,7 +5,6 @@ from rest_framework.exceptions import ValidationError
 from bookings.models import BookingDocument
 from bookings.serializers import BookingDocumentSerializer
 from bookings.utils.s3_utils import upload_to_s3
-from rest_framework.response import Response
 
 class BookingDocumentViewSet(viewsets.ModelViewSet):
     queryset = BookingDocument.objects.all().order_by("-created_at")
@@ -36,7 +35,8 @@ class BookingDocumentViewSet(viewsets.ModelViewSet):
 
 class ClientBookingDocumentViewSet(viewsets.ReadOnlyModelViewSet):
     """
-    CLIENT API:
+    CLIENT API (read-only — POST/PUT/PATCH/DELETE get a 405 from
+    ReadOnlyModelViewSet; staff upload via BookingDocumentViewSet):
     - GET /api/client/booking-documents/          → list user's documents
     - GET /api/client/booking-documents/<id>/     → retrieve single document
     """
@@ -62,25 +62,3 @@ class ClientBookingDocumentViewSet(viewsets.ReadOnlyModelViewSet):
             qs = qs.filter(booking_id=booking_id)
 
         return qs
-
-    # Disable create/update/delete for client
-    def create(self, request, *args, **kwargs):
-        return Response(
-            {"detail": "Document upload is not allowed in client mode."},
-            status=status.HTTP_405_METHOD_NOT_ALLOWED,
-        )
-
-    def update(self, request, *args, **kwargs):
-        return Response(
-            {"detail": "Update not allowed."},
-            status=status.HTTP_405_METHOD_NOT_ALLOWED,
-        )
-
-    def partial_update(self, request, *args, **kwargs):
-        return self.update(request, *args, **kwargs)
-
-    def destroy(self, request, *args, **kwargs):
-        return Response(
-            {"detail": "Delete not allowed."},
-            status=status.HTTP_405_METHOD_NOT_ALLOWED,
-        )

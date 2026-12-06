@@ -10,7 +10,6 @@ class LabCategorySerializer(serializers.ModelSerializer):
 
 class LabTestSerializer(serializers.ModelSerializer):
     category_name = serializers.CharField(source="category.name", read_only=True)
-    image_url = serializers.CharField(source="image.url", read_only=True)
     test_count = serializers.SerializerMethodField()
 
     def get_test_count(self,obj):
@@ -26,7 +25,7 @@ class LabTestSerializer(serializers.ModelSerializer):
 
 class ProfileSerializer(serializers.ModelSerializer):
     category_name = serializers.CharField(source="category.name", read_only=True)
-    image_url = serializers.CharField(source="image.url", read_only=True)
+    image_url = serializers.CharField(source="image.file_url", read_only=True)
     tests = LabTestSerializer(many=True, read_only=True)
     test_ids = serializers.PrimaryKeyRelatedField(
         queryset=LabTest.objects.all(), many=True, write_only=True, source="tests"
@@ -40,7 +39,7 @@ class ProfileSerializer(serializers.ModelSerializer):
 
 class PackageSerializer(serializers.ModelSerializer):
     category_name = serializers.CharField(source="category.name", read_only=True)
-    image_url = serializers.CharField(source="image.url", read_only=True)
+    image_url = serializers.CharField(source="image.file_url", read_only=True)
     # profiles = ProfileSerializer(many=True, read_only=True)
     tests = LabTestSerializer(many=True, read_only=True)
 

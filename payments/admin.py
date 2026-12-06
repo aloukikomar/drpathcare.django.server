@@ -6,4 +6,4 @@ from .models import BookingPayment
 class BookingPaymentAdmin(admin.ModelAdmin):
     list_display = ("id", "booking", "amount", "status", "method", "created_at")
     list_filter = ("status", "method", "created_at")
-    search_fields = ("transaction_id", "booking__id")
+    search_fields = ("gateway_payment_id", "gateway_order_id", "booking__id")

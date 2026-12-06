@@ -40,7 +40,7 @@ class ClientBookingPaymentViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticated]
     pagination_class = StandardResultsSetPagination
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
-    search_fields = ["transaction_id", "gateway_order_id", "booking__id"]
+    search_fields = ["gateway_payment_id", "gateway_order_id", "booking__id"]
     ordering_fields = ["created_at", "amount", "status"]
 
     def get_queryset(self):
@@ -66,7 +66,7 @@ class BookingPaymentViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
     pagination_class = StandardResultsSetPagination
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
-    search_fields = ["transaction_id", "provider_order_id", "booking__id", "user__email"]
+    search_fields = ["gateway_payment_id", "gateway_order_id", "booking__id", "user__email"]
     ordering_fields = ["created_at", "amount", "status"]
 
     def get_queryset(self):

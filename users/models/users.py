@@ -63,7 +63,6 @@ class Role(models.Model):
 class User(AbstractBaseUser, PermissionsMixin):
     email = models.EmailField(unique=True, null=True, blank=True)
     mobile = models.CharField(max_length=15, unique=True)
-    role = models.ForeignKey(Role, on_delete=models.PROTECT, related_name="users",blank=True, null=True)
     # 🔑 NEW: User Code (Agent / Employee Code)
     user_code = models.CharField(
         max_length=50,
