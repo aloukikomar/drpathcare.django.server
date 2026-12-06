@@ -133,6 +133,10 @@ def refresh_latest_payment_for_booking(booking_id: str) -> BookingPayment:
 
 
 
+# Booking statuses before payment; a successful payment moves these to payment_collected.
+PRE_PAYMENT_STATUSES = {"open", "rescheduled", "verified", "root_manager", "phlebo", "sample_collected"}
+
+
 def sync_booking_from_latest_payment(booking: Booking) -> None:
     """
     Syncs a Booking's payment status and method from its latest BookingPayment.
@@ -148,6 +152,27 @@ def sync_booking_from_latest_payment(booking: Booking) -> None:
     if not latest_payment:
         return
 
+    # A payment that just succeeded while the booking is still before the
+    # payment stage must move the booking forward like cash/UPI do. Saving
+    # the Booking (instead of .update()) fires bookings.signals, which sets
+    # status/customer_status to payment_collected and sends the customer the
+    # "payment received" update. Before this, online payments set
+    # payment_status=success but left the booking stuck at e.g.
+    # sample_collected, where the Report Uploader can't act on it.
+    current = Booking.objects.filter(pk=booking.pk).first()
+    if (
+        current is not None
+        and latest_payment.status == "success"
+        and current.payment_status != "success"
+        and current.status in PRE_PAYMENT_STATUSES
+    ):
+        current.payment_status = latest_payment.status
+        current.payment_method = latest_payment.method
+        current.save(update_fields=["payment_status", "payment_method"])
+        return
+
+    # Everything else (failed/initiated, already paid, cancelled/completed
+    # bookings): sync the fields only, as before — no status change.
     Booking.objects.filter(pk=booking.pk).update(
         payment_status=latest_payment.status,
         payment_method=latest_payment.method
