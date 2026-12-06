@@ -14,6 +14,7 @@ from bookings.apis import (
     ClientBookingDocumentViewSet,
     BookingActionTrackerCRMViewSet,
     DashboardAPIView,
+    DashboardStaffOptionsAPIView,
     BookingBulkUpdateViewSet,
     CallConnectAPIView,
 )
@@ -57,6 +58,11 @@ urlpatterns = [
         'crm/dashboard/',
         DashboardAPIView.as_view(),
         name='crm-dashboard'
+    ),
+    path(
+        'crm/dashboard/staff-options/',
+        DashboardStaffOptionsAPIView.as_view(),
+        name='crm-dashboard-staff-options'
     ),
 
     # Public booking details (no auth required)
