@@ -14,6 +14,68 @@ from bookings.utils.s3_utils import PresignedFileURLField
 
 
 
+# Which role is handling a booking at each status (for the "current" marker in
+# the CRM team stack). Statuses not listed (open, verified, completed,
+# cancelled, ...) are waiting in a queue or finished: nobody is "current".
+STATUS_HANDLER_ROLE = {
+    "root_manager": "Root Manager",
+    "phlebo": "Phlebo",
+    "sample_collected": "Phlebo",
+    "payment_collected": "Report Uploader",
+    "report_uploaded": "Report Uploader",
+    "health_manager": "Health Manager",
+    "dietitian": "Dietitian",
+}
+
+
+def build_booking_team(obj, request):
+    """
+    Everyone involved in a booking, creator first:
+    [{id, name, role, mobile, is_creator, is_current}]
+    - is_creator: user of the booking's first tracker entry (may not be assigned)
+    - is_current: assigned user whose role handles the current status
+      (STATUS_HANDLER_ROLE); none while queued/finished
+    Uses prefetched data when present (list endpoint); otherwise one query for
+    the first action (single-booking endpoint).
+    """
+    def person(u, **flags):
+        mobile = u.mobile or ""
+        if mobile and should_mask_mobile_for(request, u):
+            mobile = mask_mobile(mobile)
+        return {
+            "id": u.id,
+            "name": u.full_name or mobile,
+            "role": u.role.name if u.role else "User",
+            "mobile": mobile,
+            "is_creator": False,
+            "is_current": False,
+            **flags,
+        }
+
+    assigned = list(obj.assigned_users.all())
+    actions = getattr(obj, "prefetched_actions", None)
+    if actions is not None:
+        first = actions[0] if actions else None
+    else:
+        first = obj.actions.select_related("user__role").order_by("created_at").first()
+    creator = first.user if first is not None and first.user_id else None
+
+    handler_role = STATUS_HANDLER_ROLE.get(obj.status)
+    current_id = None
+    if handler_role:
+        matches = [u for u in assigned if u.role and u.role.name == handler_role]
+        current_id = matches[-1].id if matches else None
+
+    team = []
+    if creator is not None:
+        team.append(person(creator, is_creator=True, is_current=creator.id == current_id))
+    for u in assigned:
+        if creator is not None and u.id == creator.id:
+            continue
+        team.append(person(u, is_current=u.id == current_id))
+    return team
+
+
 class BookingFastListSerializer(serializers.ModelSerializer):
     user_str = serializers.SerializerMethodField()
     payment_count = serializers.IntegerField(read_only=True)
@@ -22,6 +84,7 @@ class BookingFastListSerializer(serializers.ModelSerializer):
     location_str = serializers.SerializerMethodField()
     created_by_str = serializers.SerializerMethodField()
     view_stack = serializers.SerializerMethodField()
+    team = serializers.SerializerMethodField()
     address_str = serializers.SerializerMethodField()
     # Annotated on the queryset (Count("items", distinct=True)) alongside
     # payment_count/document_count, not computed per-row.
@@ -47,11 +110,15 @@ class BookingFastListSerializer(serializers.ModelSerializer):
             "address_str",
             "created_by_str",
             "view_stack",
+            "team",
             "total_tests",   
         ]
 
     def get_view_stack(self,obj):
         return [i.full_name + " - " + i.role.name  for i in obj.assigned_users.all()]
+
+    def get_team(self, obj):
+        return build_booking_team(obj, self.context.get("request"))
 
     def get_created_by_str(self,obj):
         # obj.prefetched_actions comes from a Prefetch(..., to_attr=...) on
@@ -229,6 +296,7 @@ class BookingSerializer(serializers.ModelSerializer):
     payment_count = serializers.IntegerField(read_only=True)
     document_count = serializers.IntegerField(read_only=True)
     view_stack = serializers.SerializerMethodField()
+    team = serializers.SerializerMethodField()
 
     class Meta:
         model = Booking
@@ -239,7 +307,7 @@ class BookingSerializer(serializers.ModelSerializer):
             "status","customer_status", "payment_status", "payment_method",
             "scheduled_date", "scheduled_time_slot", "remarks",
             "items", "create_items", "actions","payment_count",
-            "document_count","view_stack",
+            "document_count","view_stack","team",
             "created_at", "updated_at", "user_detail",
         ]
         read_only_fields = [
@@ -249,6 +317,14 @@ class BookingSerializer(serializers.ModelSerializer):
 
     def get_view_stack(self,obj):
         return [i.full_name + " - " + i.role.name  for i in obj.assigned_users.all()]
+
+    def get_team(self, obj):
+        # Only for single-booking responses (booking detail page): lists using
+        # this serializer don't prefetch actions/roles, so skip to avoid N+1.
+        view = self.context.get("view")
+        if getattr(view, "action", None) != "retrieve":
+            return None
+        return build_booking_team(obj, self.context.get("request"))
         
     # -------------------------
     # Coupon helper
