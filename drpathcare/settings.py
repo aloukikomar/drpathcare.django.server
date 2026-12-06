@@ -124,12 +124,14 @@ CORS_ALLOWED_ORIGINS = [
     "https://www.drpathcare.com"
 ]
 
-# If frontend uses cookies (recommended safe defaults)
+# Session/CSRF cookies are only used by the Django admin (same site).
+# The CRM, website and mobile app authenticate with JWT bearer tokens,
+# not cookies, so cross-site cookie sending is not needed.
 CSRF_COOKIE_SECURE = True
 SESSION_COOKIE_SECURE = True
 
-CSRF_COOKIE_SAMESITE = "None"
-SESSION_COOKIE_SAMESITE = "None"
+CSRF_COOKIE_SAMESITE = "Lax"
+SESSION_COOKIE_SAMESITE = "Lax"
 
 # CORS_ALLOW_ALL_ORIGINS = True
 
