@@ -1,3 +1,5 @@
+import logging
+
 from rest_framework import viewsets, status, filters
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.decorators import action
@@ -17,6 +19,7 @@ from users.models import User
 from django.db.models import Count, Q
 from notifications.utils.push_service import send_expo_push_notification # Ensure this matches your util filename
 
+logger = logging.getLogger(__name__)
 
 
 def build_verification_notes(booking):
@@ -160,8 +163,8 @@ class BookingViewSet(viewsets.ModelViewSet):
             if new_status == "sample_collected":
                 try:
                     generate_invoice_pdf(booking.id)
-                except:
-                    pass
+                except Exception:
+                    logger.exception("Failed to generate invoice PDF for booking %s", booking.id)
             
             # ✅ SPECIAL CASE: VERIFIED
             if new_status == "verified" and booking.initial_amount:
@@ -202,7 +205,6 @@ class BookingViewSet(viewsets.ModelViewSet):
                 booking.assigned_users.add(user.id)
                 
                 if user.role.name in ['Phlebo','Root Manager','Health Manager','Dietitian']:
-                    print(user.role.name.lower().replace(" ","_"))
                     booking.status = user.role.name.lower().replace(" ","_")
                     booking.save(update_fields=["status"])
                     if user.role.name in ['Phlebo']:

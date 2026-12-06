@@ -328,7 +328,6 @@ class LabTestBulkUploadAPIView(APIView):
                 continue
 
             try:
-                print(price_value)
                 test_obj.price = Decimal(price_value)
             except Exception:
                 errors.append(f"Row {idx}: Invalid price")

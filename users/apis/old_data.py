@@ -1,5 +1,7 @@
 # users/apis/bulk_contact.py
 
+import logging
+
 from rest_framework import viewsets, filters, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -13,6 +15,8 @@ from users.constants import (
     OLD_DATA_REQUIRED_COLUMNS,
     OLD_DATA_ALLOWED_COLUMNS,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class OldDataViewSet(viewsets.ModelViewSet):
@@ -134,8 +138,9 @@ class OldDataViewSet(viewsets.ModelViewSet):
             mobile = "".join(filter(str.isdigit, raw_mobile))
 
             if not mobile:
-                print(
-                    f"SKIPPED → row={idx+1} | invalid mobile='{raw_mobile}' | name='{row.get('name')}'"
+                logger.info(
+                    "OldData import: skipped row=%s invalid mobile=%r name=%r",
+                    idx + 1, raw_mobile, row.get("name"),
                 )
                 skipped += 1
                 continue
@@ -167,9 +172,7 @@ class OldDataViewSet(viewsets.ModelViewSet):
         # -------------------------
         duplicates = {m: c for m, c in mobile_counts.items() if c > 1}
         if duplicates:
-            print("🔁 DUPLICATE MOBILES (NOT BLOCKED):")
-            for m, c in duplicates.items():
-                print(f"{m} → {c} rows")
+            logger.info("OldData import: duplicate mobiles (not blocked): %s", duplicates)
 
         return Response(
             {

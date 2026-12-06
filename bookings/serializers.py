@@ -66,13 +66,13 @@ class BookingFastListSerializer(serializers.ModelSerializer):
     def get_address_str(self,obj):
         try:
             return obj.address.line1 +', '+ obj.address.line2
-        except:
+        except (AttributeError, TypeError):
             return ''
 
     def get_location_str(self,obj):
         try:
             return obj.address.location.city +', '+ obj.address.location.state+' - '+ obj.address.location.pincode
-        except:
+        except (AttributeError, TypeError):
             return ''
 
     def get_user_str(self, obj):

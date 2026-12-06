@@ -1,6 +1,10 @@
+import logging
+
 import requests
 from django.conf import settings
 from notifications.models import PushDevice
+
+logger = logging.getLogger(__name__)
 
 def send_expo_push_notification(user_ids, title, body, extra_data=None):
     """
@@ -36,6 +40,6 @@ def send_expo_push_notification(user_ids, title, body, extra_data=None):
             timeout=10
         )
         return response.json()
-    except Exception as e:
-        print(f"Push Notification Error: {e}")
+    except Exception:
+        logger.exception("Push notification error")
         return None
