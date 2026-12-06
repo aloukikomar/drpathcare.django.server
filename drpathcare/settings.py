@@ -199,7 +199,8 @@ default ={
             'NAME': os.getenv('DB_NAME'),
             'PASSWORD': os.getenv('DB_PASSWORD'),
             'HOST': os.getenv('DB_HOST'),
-            'PORT': os.getenv('DB_PORT')
+            'PORT': os.getenv('DB_PORT'),
+            'CONN_MAX_AGE': 60,  # reuse connections for 60s instead of reconnecting every request
         }
 
 DATABASES = {
