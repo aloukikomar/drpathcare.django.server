@@ -89,10 +89,16 @@ def refresh_booking_payment_status(payment: BookingPayment) -> BookingPayment:
         payment.gateway_response = payment_link
         payment.status = new_status
 
-        # 4️⃣ If Razorpay returned payment IDs, capture first one
-        payments_list = payment_link.get("payments", [])
+        # 4️⃣ If Razorpay returned payment IDs, capture first one.
+        # The payment-link fetch lists payments as {"payment_id": "pay_..."}
+        # (not "id"). Only overwrite when an ID is present, so a refresh never
+        # wipes an ID the webhook already stored.
+        payments_list = payment_link.get("payments") or []
         if payments_list:
-            payment.gateway_payment_id = payments_list[0].get("id")
+            first = payments_list[0]
+            payment_id = first.get("payment_id") or first.get("id")
+            if payment_id:
+                payment.gateway_payment_id = payment_id
 
         payment.remarks = f"Status refreshed from Razorpay: {payment_link.get('status')}"
         payment.save()
