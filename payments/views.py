@@ -1,4 +1,7 @@
 # payments/views.py
+import json
+import logging
+
 from rest_framework import viewsets, filters, status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -10,16 +13,27 @@ from drpathcare.pagination import StandardResultsSetPagination
 from bookings.models import Booking
 from rest_framework.decorators import action
 from django.shortcuts import get_object_or_404
-from payments.utils import refresh_booking_payment_status, refresh_latest_payment_for_booking
+from payments.utils import (
+    refresh_booking_payment_status,
+    refresh_latest_payment_for_booking,
+    sync_booking_from_latest_payment,
+    client as razorpay_client,
+)
 
+from django.conf import settings
 from django.shortcuts import render, redirect
 from django.http import HttpResponse
 from django.utils.html import escape
+from django.utils.decorators import method_decorator
+from django.views.decorators.csrf import csrf_exempt
 from django.views import View
+import razorpay
 import time
 from django.db.models import Sum
 from django.utils.timezone import make_aware
 from datetime import datetime
+
+logger = logging.getLogger(__name__)
 
 class ClientBookingPaymentViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = BookingPaymentSerializer
@@ -153,6 +167,89 @@ class PaymentConfirmationView(View):
             "redirect_url": "https://drpathcare.com/",
         }
         return render(request, self.template_name, context)
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class RazorpayWebhookView(View):
+    """
+    Server-to-server payment status updates from Razorpay.
+
+    PaymentConfirmationView above only fires when the customer's browser
+    completes the payment-link callback redirect; if that never happens
+    (closed tab, dropped connection, etc.) the booking stays stuck on its
+    last known status even though Razorpay has the payment. This endpoint
+    makes Razorpay push status changes directly, independent of the
+    customer's browser.
+
+    Setup (one-time, in the Razorpay dashboard): add a webhook pointing
+    at POST {BASE_URL}/api/webhook/razorpay/, subscribed to the
+    `payment_link.*` events, and copy its secret into
+    RAZORPAY_WEBHOOK_SECRET in .env.
+    """
+
+    STATUS_MAP = {
+        "paid": "success",
+        "cancelled": "failed",
+        "expired": "failed",
+    }
+
+    def post(self, request, *args, **kwargs):
+        signature = request.headers.get("X-Razorpay-Signature", "")
+        secret = settings.RAZORPAY_WEBHOOK_SECRET
+
+        if not secret:
+            logger.error("Razorpay webhook received but RAZORPAY_WEBHOOK_SECRET is not configured")
+            return HttpResponse(status=503)
+
+        try:
+            razorpay_client.utility.verify_webhook_signature(
+                request.body.decode("utf-8"), signature, secret
+            )
+        except razorpay.errors.SignatureVerificationError:
+            logger.warning("Razorpay webhook signature verification failed")
+            return HttpResponse(status=400)
+
+        event = json.loads(request.body)
+
+        if event.get("event", "").startswith("payment_link."):
+            self._handle_payment_link_event(event)
+
+        # Always 200 once the signature checks out, even for event types we
+        # don't act on - Razorpay retries (and eventually disables the
+        # webhook) on non-2xx responses.
+        return HttpResponse(status=200)
+
+    def _handle_payment_link_event(self, event):
+        payload = event.get("payload", {})
+        link_entity = payload.get("payment_link", {}).get("entity", {})
+        link_id = link_entity.get("id")
+        link_status = link_entity.get("status")
+
+        new_status = self.STATUS_MAP.get(link_status)
+        if not link_id or not new_status:
+            return
+
+        payment = (
+            BookingPayment.objects.filter(gateway_order_id=link_id)
+            .order_by("-created_at")
+            .first()
+        )
+        if not payment:
+            logger.warning("Razorpay webhook: no BookingPayment for payment_link %s", link_id)
+            return
+
+        payment.status = new_status
+        payment.gateway_response = event
+
+        payment_entity = payload.get("payment", {}).get("entity", {})
+        if payment_entity.get("id"):
+            payment.gateway_payment_id = payment_entity["id"]
+
+        payment.remarks = f"Status updated via webhook: {link_status}"
+        payment.save()
+
+        sync_booking_from_latest_payment(payment.booking)
+
 
 class AgentIncentiveViewSet(viewsets.ModelViewSet):
     # queryset = (

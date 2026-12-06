@@ -7,6 +7,7 @@ from .views import (
     BookingPaymentViewSet,
     ClientBookingPaymentViewSet,
     PaymentConfirmationView,
+    RazorpayWebhookView,
 )
 
 # Admin / staff / internal router
@@ -27,7 +28,10 @@ urlpatterns = [
     path("client/", include(client_router.urls)),
 
     # Payment-confirmation endpoint
-    path("payment-confirmation/<uuid:booking_id>/", 
-         PaymentConfirmationView.as_view(), 
+    path("payment-confirmation/<uuid:booking_id>/",
+         PaymentConfirmationView.as_view(),
          name="payment-confirmation"),
+
+    # Razorpay server-to-server webhook
+    path("webhook/razorpay/", RazorpayWebhookView.as_view(), name="razorpay-webhook"),
 ]
