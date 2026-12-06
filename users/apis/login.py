@@ -4,7 +4,8 @@ from rest_framework import status
 from django.contrib.auth import get_user_model
 from users.models import OTP
 from users.serializers import SendOTPSerializer, VerifyOTPSerializer
-import random
+from users.throttles import OTPSendThrottle, OTPVerifyThrottle, MPINVerifyThrottle
+import secrets
 from rest_framework_simplejwt.tokens import RefreshToken
 from notifications.utils import send_sms_from_template
 
@@ -18,6 +19,7 @@ User = get_user_model()
 CRM_ROLES = ["Admin", "Staff", "Manager","Agent"]  # update as per your role model
 class SendOTPView(APIView):
     permission_classes = []
+    throttle_classes = [OTPSendThrottle]
 
     def post(self, request):
         """
@@ -33,8 +35,8 @@ class SendOTPView(APIView):
         serializer.is_valid(raise_exception=True)
         mobile = serializer.validated_data["mobile"]
 
-        # ✅ Generate OTP
-        code = str(random.randint(1000, 9999))
+        # ✅ Generate OTP (cryptographically secure, not random.randint)
+        code = str(secrets.randbelow(9000) + 1000)
 
         # ✅ Check if user exists
         user = User.objects.filter(mobile=mobile,is_active=True).first()
@@ -76,6 +78,7 @@ class SendOTPView(APIView):
 # -----------------------------
 class VerifyOTPView(APIView):
     permission_classes = []
+    throttle_classes = [OTPVerifyThrottle]
 
     def post(self, request):
         from users.serializers import VerifyOTPSerializer  # import here to avoid circular import
@@ -97,14 +100,9 @@ class VerifyOTPView(APIView):
             )
 
         # ✅ Validate OTP
-        otp_obj = (
-            OTP.objects.filter(mobile=mobile, code=otp_code)
-            .order_by("-created_at")
-            .first()
-        )
-
-        if not otp_obj or otp_obj.is_expired():
-            return Response({"error": "Invalid or expired OTP"}, status=status.HTTP_400_BAD_REQUEST)
+        otp_obj, error = OTP.verify(mobile, otp_code)
+        if error:
+            return Response({"error": error}, status=status.HTTP_400_BAD_REQUEST)
 
         # ✅ Issue JWT tokens
         refresh = RefreshToken.for_user(user)
@@ -142,6 +140,7 @@ class VerifyCustomerOTPView(APIView):
     """
 
     permission_classes = []
+    throttle_classes = [OTPVerifyThrottle]
 
     def post(self, request):
         from users.serializers import VerifyOTPSerializer
@@ -151,19 +150,13 @@ class VerifyCustomerOTPView(APIView):
         mobile = serializer.validated_data["mobile"]
         otp_code = serializer.validated_data["otp"]
 
-        # 🧩 Fetch latest OTP by mobile
-        otp_obj = (
-            OTP.objects.filter(mobile=mobile, code=otp_code)
-            .order_by("-created_at")
-            .first()
-        )
-
-        if not otp_obj or otp_obj.is_expired():
-            return Response({"error": "Invalid or expired OTP"}, status=status.HTTP_400_BAD_REQUEST)
+        # 🧩 Validate OTP
+        otp_obj, error = OTP.verify(mobile, otp_code)
+        if error:
+            return Response({"error": error}, status=status.HTTP_400_BAD_REQUEST)
 
         # 🧩 Check if user exists
         user = User.objects.filter(mobile=mobile,is_active=True).first()
-        print(request.data)
         # 🧩 If user doesn't exist, create from provided info
         if not user:
             user_data = {
@@ -221,6 +214,7 @@ class VerifyCustomerOTPView(APIView):
 # -----------------------------
 class VerifyMPINView(APIView):
     permission_classes = []
+    throttle_classes = [MPINVerifyThrottle]
 
     def post(self, request):
         from users.serializers import VerifyMPINSerializer

@@ -263,6 +263,11 @@ REST_FRAMEWORK = {
     ),
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 10,  # default items per page
+    "DEFAULT_THROTTLE_RATES": {
+        "otp_send": "3/hour",
+        "otp_verify": "10/hour",
+        "mpin_verify": "10/hour",
+    },
 }
 
 # ==== STATIC FILES ====
