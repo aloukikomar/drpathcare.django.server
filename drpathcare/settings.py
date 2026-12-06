@@ -83,9 +83,19 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY = os.getenv("SECRET_KEY")
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+# Defaults to False (safe) - set DEBUG=True in .env only on your local machine,
+# and make sure that line is NOT carried over when you copy .env to the server.
+DEBUG = os.getenv("DEBUG", "False").strip().lower() == "true"
 
-ALLOWED_HOSTS = ['*']
+ALLOWED_HOSTS = [
+    h.strip()
+    for h in os.getenv(
+        "ALLOWED_HOSTS",
+        "be.drpathcare.com,test.drpathcare.com,crm.drpathcare.com,"
+        "drpathcare.com,www.drpathcare.com,localhost,127.0.0.1",
+    ).split(",")
+    if h.strip()
+]
 
 # CORS_ALLOWED_ORIGINS = [
 #     "http://localhost:3000",  # React frontend
