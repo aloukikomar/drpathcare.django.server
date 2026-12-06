@@ -3,10 +3,12 @@ from rest_framework import serializers
 from .models import BookingPayment,AgentIncentive,Booking
 from bookings.serializers import BookingSerializer
 from users.serializers import UserSerializer
+from bookings.utils.s3_utils import PresignedFileURLField
 from django.db import transaction
 
 
 class BookingPaymentSerializer(serializers.ModelSerializer):
+    file_url = PresignedFileURLField()
     # booking_detail = BookingSerializer(source="booking", read_only=True)
     user_detail = UserSerializer(source="user", read_only=True)
 

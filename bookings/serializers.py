@@ -10,6 +10,7 @@ from users.serializers import (
 )
 from users.utils import mask_mobile, should_mask_mobile_for
 from lab.serializers import LabTestSerializer, ProfileSerializer, PackageSerializer
+from bookings.utils.s3_utils import PresignedFileURLField
 
 
 
@@ -167,6 +168,8 @@ class ClientPaymentSerializer(serializers.ModelSerializer):
 
 
 class ClientDocumentSerializer(serializers.ModelSerializer):
+    file_url = PresignedFileURLField()
+
     class Meta:
         model = BookingDocument
         fields = [
@@ -337,6 +340,7 @@ class CartSerializer(serializers.ModelSerializer):
 
 
 class BookingDocumentSerializer(serializers.ModelSerializer):
+    file_url = PresignedFileURLField()
     uploaded_by_name = serializers.SerializerMethodField()
     booking_code = serializers.SerializerMethodField()
 

@@ -30,7 +30,7 @@ AWS_S3_REGION_NAME = os.getenv("AWS_DEFAULT_REGION")
 AWS_S3_SIGNATURE_VERSION = "s3v4"
 AWS_S3_ADDRESSING_STYLE = "path"
 
-AWS_DEFAULT_ACL = "public-read"
+AWS_DEFAULT_ACL = None  # bucket is private; files are served via presigned URLs
 AWS_QUERYSTRING_AUTH = False
 AWS_S3_FILE_OVERWRITE = False
 AWS_S3_VERIFY = True

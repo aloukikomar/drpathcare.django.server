@@ -83,10 +83,10 @@ class ContentManagerViewSet(viewsets.ModelViewSet):
             file_obj,
             settings.AWS_STORAGE_BUCKET_NAME,
             filename,
-            ExtraArgs={
-                "ContentType": file_obj.content_type,
-                "ACL": "public-read",  # important for read access
-            },
+            # No per-object ACL: public read for website content comes from the
+            # bucket policy on the content/ prefix (ACLs are disabled once the
+            # bucket uses BucketOwnerEnforced object ownership).
+            ExtraArgs={"ContentType": file_obj.content_type},
         )
 
         return (
