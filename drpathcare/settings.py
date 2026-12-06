@@ -13,12 +13,14 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 from pathlib import Path
 import os
 from dotenv import load_dotenv
-import ssl
-import smtplib
-
-from django.core.mail.backends.smtp import EmailBackend
+import certifi
 
 load_dotenv()
+
+# Ensure ssl.create_default_context() (used by Django's SMTP backend, boto3,
+# requests, etc.) has a CA bundle to verify against, regardless of whether
+# the host OS has one configured.
+os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
 #all env variables
 AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID")
@@ -59,21 +61,7 @@ EXOTEL_API_TOKEN = os.getenv('EXOTEL_API_TOKEN')
 EXOTEL_CALLER_ID = os.getenv('EXOTEL_CALLER_ID')
 
 
-class TrustAllEmailBackend(EmailBackend):
-    def open(self):
-        self.connection = smtplib.SMTP_SSL(
-            self.host,
-            self.port,
-            timeout=self.timeout,
-            context=ssl._create_unverified_context()
-        )
-        self.connection.login(self.username, self.password)
-        return True
-
-EMAIL_BACKEND = "drpathcare.settings.TrustAllEmailBackend"
-
-
-# EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
 EMAIL_HOST = "smtpout.secureserver.net"     # GoDaddy SMTP host
 EMAIL_PORT = 465                            # TLS port (or 465 for SSL)
 EMAIL_USE_TLS = False                        # Use TLS for port 587
