@@ -141,18 +141,22 @@ class User(AbstractBaseUser, PermissionsMixin):
         if self.role.view_all:
             return None
 
-        # 👥 Hierarchical users (self + children)
-        ids = set()
+        # 👥 Hierarchical users (self + children), walked level-by-level
+        # (one query per level) instead of one query per user in the tree.
+        ids = {self.id}
+        frontier = [self.id]
 
-        def collect(user):
-            if user.id in ids:
-                return
-            ids.add(user.id)
+        while frontier:
+            children = list(
+                User.objects.filter(parent_id__in=frontier, role__isnull=False)
+                .exclude(id__in=ids)
+                .values_list("id", flat=True)
+            )
+            if not children:
+                break
+            ids.update(children)
+            frontier = children
 
-            for child in user.children.filter(role__isnull=False):
-                collect(child)
-
-        collect(self)
         return list(ids)
     
 
