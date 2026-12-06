@@ -22,8 +22,9 @@ class BookingFastListSerializer(serializers.ModelSerializer):
     created_by_str = serializers.SerializerMethodField()
     view_stack = serializers.SerializerMethodField()
     address_str = serializers.SerializerMethodField()
-    # ✅ NEW
-    total_tests = serializers.SerializerMethodField()
+    # Annotated on the queryset (Count("items", distinct=True)) alongside
+    # payment_count/document_count, not computed per-row.
+    total_tests = serializers.IntegerField(read_only=True)
 
     class Meta:
         model = Booking
@@ -48,25 +49,18 @@ class BookingFastListSerializer(serializers.ModelSerializer):
             "total_tests",   
         ]
 
-    # -------------------------
-    # NEW: total tests count
-    # -------------------------
-    def get_total_tests(self, obj):
-        """
-        Counts booking items (tests/profiles/packages).
-        Uses related manager — no extra DB hit if prefetched.
-        """
-        try:
-            return obj.items.count()
-        except Exception:
-            return 0
-
-
     def get_view_stack(self,obj):
         return [i.full_name + " - " + i.role.name  for i in obj.assigned_users.all()]
 
     def get_created_by_str(self,obj):
-        action = obj.actions.order_by("created_at").first()
+        # obj.prefetched_actions comes from a Prefetch(..., to_attr=...) on
+        # the queryset, pre-ordered by created_at. Calling .order_by() on
+        # obj.actions here instead would issue a fresh query per row and
+        # silently defeat the prefetch.
+        actions = obj.prefetched_actions
+        if not actions:
+            return ""
+        action = actions[0]
         return action.user.full_name + " - " + (action.user.role.name if action.user.role else "User")
 
     def get_address_str(self,obj):

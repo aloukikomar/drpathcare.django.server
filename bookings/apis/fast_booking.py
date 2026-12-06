@@ -1,10 +1,11 @@
 from rest_framework import viewsets, permissions, filters
 from drpathcare.pagination import StandardResultsSetPagination
 from bookings.models import Booking
+from bookings.models.booking_tracker import BookingActionTracker
 from bookings.serializers import BookingFastListSerializer
 from django.conf import settings
 from datetime import datetime
-from django.db.models import Count, Q
+from django.db.models import Count, Prefetch, Q
 from django.utils.timezone import make_aware
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -103,41 +104,39 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
         # ----------------------------------
         # ⚡ SPEED OPTIMIZATION
         # ----------------------------------
+        # NOTE: this previously only select_related("user"), while the
+        # serializer also touches obj.address, obj.address.location,
+        # obj.actions, obj.assigned_users (+ each one's .role), and
+        # obj.items.count() per row - i.e. 5-8+ extra queries per booking
+        # on a paginated list. select_related/prefetch_related below cover
+        # all of those, and total_tests moves to an annotation alongside
+        # the existing payment_count/document_count.
         return (
             qs
             .distinct()  # REQUIRED because of M2M + joins
-            .only(
-                "id",
-                "ref_id",
-                "status",
-                "payment_status",
-                "final_amount",
-                "created_at",
-                "scheduled_date",
-                "scheduled_time_slot",
-                "address__location",
-                "user__first_name",
-                "user__last_name",
-                "user__mobile",
+            .select_related("user", "address", "address__location")
+            .prefetch_related(
+                "assigned_users__role",
+                Prefetch(
+                    "actions",
+                    queryset=BookingActionTracker.objects.select_related("user__role").order_by("created_at"),
+                    to_attr="prefetched_actions",
+                ),
             )
-            .select_related("user")
             .annotate(
                 payment_count=Count("payments", distinct=True),
                 document_count=Count("documents", distinct=True),
+                total_tests=Count("items", distinct=True),
             )
             .order_by("-created_at")
         )
 
     @action(detail=False, methods=['get'])
     def export(self, request):
-        # We add prefetches specifically for the serializer needs
-        queryset = self.get_queryset().prefetch_related(
-            'items', 
-            'actions__user', 
-            'assigned_users__role',
-            'address__location'
-        )
-        
+        # get_queryset() already carries everything the serializer needs
+        # (see the select_related/prefetch_related above).
+        queryset = self.get_queryset()
+
         user_email = request.user.email
         generate_booking_excel_and_email(
             queryset, # Safety cap
