@@ -98,12 +98,12 @@ class Booking(models.Model):
     admin_discount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
     initial_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
 
-    status = models.CharField(max_length=30, choices=STATUS_CHOICES, default="open")
+    status = models.CharField(max_length=30, choices=STATUS_CHOICES, default="open", db_index=True)
     customer_status = models.CharField(max_length=30, choices=CUSTOMER_STATUS_CHOICES, default="registered")
-    payment_status = models.CharField(max_length=30, choices=PAYMENT_STATUS_CHOICES, default="pending")
+    payment_status = models.CharField(max_length=30, choices=PAYMENT_STATUS_CHOICES, default="pending", db_index=True)
     payment_method = models.CharField(max_length=30, choices=PAYMENT_METHOD_CHOICES, null=True, blank=True)
 
-    scheduled_date = models.DateField(null=True, blank=True)
+    scheduled_date = models.DateField(null=True, blank=True, db_index=True)
 
     # 🆕 Replaced scheduled_time
     scheduled_time_slot = models.CharField(
@@ -115,7 +115,7 @@ class Booking(models.Model):
 
     remarks = models.TextField(blank=True, null=True)
 
-    created_at = models.DateTimeField(auto_now_add=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     def __str__(self):
