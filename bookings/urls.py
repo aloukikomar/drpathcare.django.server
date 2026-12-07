@@ -15,6 +15,7 @@ from bookings.apis import (
     BookingActionTrackerCRMViewSet,
     DashboardAPIView,
     DashboardStaffOptionsAPIView,
+    DashboardChartsAPIView,
     BookingBulkUpdateViewSet,
     CallConnectAPIView,
 )
@@ -58,6 +59,11 @@ urlpatterns = [
         'crm/dashboard/',
         DashboardAPIView.as_view(),
         name='crm-dashboard'
+    ),
+    path(
+        'crm/dashboard/charts/',
+        DashboardChartsAPIView.as_view(),
+        name='crm-dashboard-charts'
     ),
     path(
         'crm/dashboard/staff-options/',

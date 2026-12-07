@@ -53,27 +53,27 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
 
     
 
-    def get_queryset(self):
+    def filtered_bookings(self, params, *, include_location: bool = True):
+        """
+        Bookings visible to the requester with the list's filters applied
+        (status, payment, user, staff/team, incentive, date range, and - unless
+        include_location=False - state/city). Shared by the list, the export
+        and the state/city dropdown counts so they always agree.
+        Caller checks that the requester has a CRM role.
+        """
         user = self.request.user
-
-        # ----------------------------------
-        # CRM-only access
-        # ----------------------------------
-        if not user.role:
-            return Booking.objects.none()
-
         qs = Booking.objects.all()
 
         # ----------------------------------
         # Query params
         # ----------------------------------
-        status_param = self.request.query_params.get("status")
-        payment_status_param = self.request.query_params.get("payment_status")
-        user_param = self.request.query_params.get("user")
-        incentive = self.request.query_params.get("incentive")
+        status_param = params.get("status")
+        payment_status_param = params.get("payment_status")
+        user_param = params.get("user")
+        incentive = params.get("incentive")
 
-        date_from = self.request.query_params.get("date_from")
-        date_to = self.request.query_params.get("date_to")
+        date_from = params.get("date_from")
+        date_to = params.get("date_to")
 
         assigned_ids = user.get_assigned_users
 
@@ -83,6 +83,14 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
         if status_param:
             qs = qs.filter(status=status_param)
         
+        # Address-level filters (case-insensitive exact match on the booking's address)
+        state_param = (params.get("state") or "").strip() if include_location else ""
+        city_param = (params.get("city") or "").strip() if include_location else ""
+        if state_param:
+            qs = qs.filter(address__location__state__iexact=state_param)
+        if city_param:
+            qs = qs.filter(address__location__city__iexact=city_param)
+
         if payment_status_param:
             qs = qs.filter(payment_status=payment_status_param)
 
@@ -102,7 +110,6 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
         # staff_id is outside the requester's visible tree. Without
         # staff_id/scope the list behaves exactly as before.
         # ----------------------------------
-        params = self.request.query_params
         if params.get("staff_id") or params.get("scope"):
             staff_scope = resolve_staff_scope(user, params, default_to_viewer_team=False)
             if staff_scope.user_ids is not None:
@@ -133,6 +140,19 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
                 Q(created_at__date__range=(df, dt)) |
                 Q(scheduled_date__range=(df, dt))
             )
+        return qs
+
+    def get_queryset(self):
+        user = self.request.user
+
+        # ----------------------------------
+        # CRM-only access
+        # ----------------------------------
+        if not user.role:
+            return Booking.objects.none()
+
+        qs = self.filtered_bookings(self.request.query_params)
+
         # ----------------------------------
         # ⚡ SPEED OPTIMIZATION
         # ----------------------------------
@@ -163,6 +183,43 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
             )
             .order_by("-created_at")
         )
+
+    @action(detail=False, methods=["get"], url_path="locations")
+    def locations(self, request):
+        """
+        States and cities in the bookings matching the current list filters (same
+        params as the list), for the filter dropdowns:
+        {"states": [{"state", "count"}], "cities": [{"city", "state", "count"}]}.
+        Options with no matching bookings are not returned.
+        """
+        user = request.user
+        if not user.role:
+            return Response({"states": [], "cities": []})
+        # Same filters as the list (dates, staff/team, status, payment, search…),
+        # except state/city themselves, so each option's count is exactly what
+        # the list shows when that option is picked.
+        qs = self.filtered_bookings(request.query_params, include_location=False)
+        qs = filters.SearchFilter().filter_queryset(request, qs, self)
+        rows = (
+            qs.exclude(address__location__isnull=True)
+            .values("address__location__state", "address__location__city")
+            .annotate(n=Count("id"))
+            .order_by()
+        )
+        states: dict[str, int] = {}
+        cities: dict[tuple[str, str], int] = {}
+        for r in rows:
+            state = (r["address__location__state"] or "").strip()
+            city = (r["address__location__city"] or "").strip()
+            if state:
+                states[state.upper()] = states.get(state.upper(), 0) + r["n"]
+            if city:
+                key = (city.upper(), state.upper())
+                cities[key] = cities.get(key, 0) + r["n"]
+        return Response({
+            "states": [{"state": s_, "count": n} for s_, n in sorted(states.items())],
+            "cities": [{"city": c, "state": st, "count": n} for (c, st), n in sorted(cities.items())],
+        })
 
     @action(detail=False, methods=['get'])
     def export(self, request):
