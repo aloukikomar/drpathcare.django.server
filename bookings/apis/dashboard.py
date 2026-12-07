@@ -1,9 +1,8 @@
 from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
-from django.db.models import Count, OuterRef, Q, Subquery, Sum
+from django.db.models import Count, OuterRef, Subquery, Sum
 from django.db.models.functions import TruncDate, TruncHour, TruncMonth, TruncWeek
 from django.utils import timezone
 from rest_framework.views import APIView
@@ -13,7 +12,8 @@ from rest_framework.response import Response
 from bookings.models import Booking
 from payments.models import AgentIncentive
 from notifications.models import Enquiry
-from bookings.utils.staff_scope import build_staff_options, display_name, resolve_staff_scope
+from bookings.utils.dates import IST, created_in, created_or_scheduled_in
+from bookings.utils.staff_scope import build_staff_options, resolve_staff_scope
 
 
 # --------------------------------------------------
@@ -29,10 +29,7 @@ def filter_booking_operational(qs, request):
     df = datetime.strptime(date_from, "%Y-%m-%d").date()
     dt = datetime.strptime(date_to, "%Y-%m-%d").date()
 
-    return qs.filter(
-        Q(created_at__date__range=(df, dt)) |
-        Q(scheduled_date__range=(df, dt))
-    )
+    return qs.filter(created_or_scheduled_in(df, dt))
 
 
 # --------------------------------------------------
@@ -48,7 +45,7 @@ def filter_created_only(qs, request):
     df = datetime.strptime(date_from, "%Y-%m-%d").date()
     dt = datetime.strptime(date_to, "%Y-%m-%d").date()
 
-    return qs.filter(created_at__date__range=(df, dt))
+    return qs.filter(created_in(df, dt))
 
 
 # Statuses counted as "completed" revenue (payment collected or later).
@@ -79,12 +76,6 @@ class DashboardAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        # Date filters use IST days (TIME_ZONE is UTC, so `__date` would
-        # otherwise put 00:00-05:30 IST bookings on the previous day).
-        with timezone.override(ZoneInfo("Asia/Kolkata")):
-            return self._get(request)
-
-    def _get(self, request):
         staff_scope = resolve_staff_scope(request.user, request.query_params)
         user_ids = staff_scope.user_ids  # None = everything
 
@@ -172,7 +163,6 @@ class DashboardStaffOptionsAPIView(APIView):
 # --------------------------------------------------
 # CHARTS: trend over time + per-agent breakdown
 # --------------------------------------------------
-IST = ZoneInfo("Asia/Kolkata")
 
 # Roles that "own" a booking commercially. Every booking has at most one
 # assignee with one of these roles; operational roles (phlebo, report
@@ -289,21 +279,28 @@ class DashboardChartsAPIView(APIView):
                 bucket = agents.setdefault(row["agent_id"], _empty_bucket())
             _add(bucket, row["status"], row["n"], row["amt"])
 
-        User = get_user_model()
-        people = {
-            u.id: u
-            for u in User.objects.filter(id__in=agents.keys()).select_related("role")
-            .only("id", "first_name", "last_name", "mobile", "is_active", "role__name")
+        # All staff in one query: names for the columns + the parent chain
+        # for teams (a few hundred rows at most).
+        staff = {
+            u["id"]: {
+                "parent_id": u["parent_id"],
+                "role": u["role__name"],
+                "is_active": u["is_active"],
+                "name": f"{u['first_name'] or ''} {u['last_name'] or ''}".strip() or u["mobile"] or f"User {u['id']}",
+            }
+            for u in get_user_model().objects.filter(role__isnull=False).values(
+                "id", "parent_id", "role__name", "is_active", "first_name", "last_name", "mobile"
+            )
         }
         selected = set(user_ids) if user_ids is not None else None
         rows = []
         for uid, b in agents.items():
-            u = people.get(uid)
+            u = staff.get(uid)
             rows.append({
                 "id": uid,
-                "name": display_name(u) if u else f"User {uid}",
-                "role": u.role.name if u and u.role_id else None,
-                "is_active": bool(u and u.is_active),
+                "name": u["name"] if u else f"User {uid}",
+                "role": u["role"] if u else None,
+                "is_active": bool(u and u["is_active"]),
                 # booking reached the selection through someone else on it
                 # (e.g. a team phlebo) while the agent is outside the team
                 "outside_selection": selected is not None and uid not in selected,
@@ -325,7 +322,7 @@ class DashboardChartsAPIView(APIView):
             else:
                 gran, trunc = "month", TruncMonth
 
-            created = qs.filter(created_at__date__range=(df, dt))
+            created = qs.filter(created_in(df, dt))
             per = {}
             for row in (
                 created.annotate(b=trunc("created_at", tzinfo=IST) if trunc is not TruncDate else trunc("created_at"))
@@ -360,31 +357,24 @@ class DashboardChartsAPIView(APIView):
             for k in keys:
                 trend["points"].append({"bucket": k.isoformat(), **per.get(k, _empty_bucket())})
             trend["granularity"] = gran
-            trend["scheduled_only"] = qs.count() - created.count()
+            in_range = sum(r["total"] for r in rows) + unassigned["total"]
+            trend["scheduled_only"] = in_range - sum(p["total"] for p in per.values())
 
         # ---------------- by team (Team Lead) ----------------
-        staff = {
-            u["id"]: {"parent_id": u["parent_id"], "role": u["role__name"]}
-            for u in User.objects.filter(role__isnull=False).values("id", "parent_id", "role__name")
-        }
         teams = {}
         for r in rows:
             tl = _team_lead_of(r["id"], staff)
             t = teams.setdefault(tl, {**_empty_bucket(), "agents": 0})
             _merge(t, r)
             t["agents"] += 1
-        tl_people = {
-            u.id: u for u in User.objects.filter(id__in=[k for k in teams if k is not None])
-            .only("id", "first_name", "last_name", "mobile", "is_active")
-        }
         by_team = []
         for tl, b in teams.items():
-            u = tl_people.get(tl)
+            u = staff.get(tl) if tl is not None else None
             by_team.append({
                 "id": tl,
-                "name": display_name(u) if u else "No team lead",
+                "name": u["name"] if u else "No team lead",
                 "role": TEAM_LEAD_ROLE if u else None,
-                "is_active": bool(u and u.is_active),
+                "is_active": bool(u and u["is_active"]),
                 **b,
             })
         # real teams by size first, "No team lead" last

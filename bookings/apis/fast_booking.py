@@ -1,3 +1,4 @@
+from bookings.utils.dates import created_or_scheduled_in
 from rest_framework import viewsets, permissions, filters
 from drpathcare.pagination import StandardResultsSetPagination
 from bookings.models import Booking
@@ -5,7 +6,7 @@ from bookings.models.booking_tracker import BookingActionTracker
 from bookings.serializers import BookingFastListSerializer
 from django.conf import settings
 from datetime import datetime
-from django.db.models import Count, Exists, IntegerField, OuterRef, Prefetch, Q, Subquery
+from django.db.models import Count, Exists, IntegerField, OuterRef, Prefetch, Subquery
 from django.db.models.functions import Coalesce
 from django.utils.timezone import make_aware
 from rest_framework.decorators import action
@@ -136,10 +137,7 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
             df = datetime.strptime(date_from, "%Y-%m-%d").date()
             dt = datetime.strptime(date_to, "%Y-%m-%d").date()
 
-            qs = qs.filter(
-                Q(created_at__date__range=(df, dt)) |
-                Q(scheduled_date__range=(df, dt))
-            )
+            qs = qs.filter(created_or_scheduled_in(df, dt))
         return qs
 
     def get_queryset(self):
