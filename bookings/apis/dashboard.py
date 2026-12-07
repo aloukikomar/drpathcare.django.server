@@ -237,7 +237,8 @@ class DashboardChartsAPIView(APIView):
     by_agent: the bookings counted in Total Bookings, split by the sales
       person assigned to each (one per booking) and by booking status
       (`statuses`: {status: {count, amount}}). Bars add up to the total;
-      bookings with no sales assignee are "Unassigned".
+      bookings with no sales assignee (e.g. created by a Health Manager) are
+      returned as `unassigned`; the CRM labels them "Non-agent".
     by_team: the same, grouped by each agent's Team Lead (nearest Team Lead
       above them in the current hierarchy; a Team Lead's own bookings count
       for their team). Agents with no Team Lead above them -> "No team lead".
