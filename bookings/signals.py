@@ -160,7 +160,12 @@ def post_save_booking_handler(sender, instance: Booking, created, **kwargs):
             ):
                 Booking.objects.filter(pk=instance.pk).update(customer_status=new_customer_status)
 
-            # 🟢 Step 5: Send notification only if key fields changed
+            # 🟢 Step 5: Send notification only if key fields changed.
+            # No customer message for a reschedule (owner's decision): the
+            # booking goes back through verification and the next status
+            # change notifies them.
+            if instance.status == "rescheduled":
+                return
             if (
                 old_status != instance.status
                 or old_payment_status != instance.payment_status
