@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from django.contrib.auth import get_user_model
 from django.db.models import Count, OuterRef, Subquery, Sum
+from django.db.models.functions import Coalesce
 from django.db.models.functions import TruncDate, TruncHour, TruncMonth, TruncWeek
 from django.utils import timezone
 from rest_framework.views import APIView
@@ -10,6 +11,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from bookings.models import Booking
+from bookings.models.booking_tracker import BookingActionTracker
 from payments.models import AgentIncentive
 from notifications.models import Enquiry
 from bookings.utils.dates import IST, created_in, created_or_scheduled_in
@@ -227,11 +229,13 @@ class DashboardChartsAPIView(APIView):
     by_agent: the bookings counted in Total Bookings, split by the sales
       person assigned to each (one per booking) and by booking status
       (`statuses`: {status: {count, amount}}). Bars add up to the total;
-      bookings with no sales assignee (e.g. created by a Health Manager) are
-      returned as `unassigned`; the CRM labels them "Non-agent".
+      bookings with no sales assignee are credited to the staff member who
+      created them (e.g. a Health Manager), else to the first staff member
+      assigned; only bookings with no staff at all are `unassigned`.
     by_team: the same, grouped by each agent's Team Lead (nearest Team Lead
       above them in the current hierarchy; a Team Lead's own bookings count
-      for their team). Agents with no Team Lead above them -> "No team lead".
+      for their team). Agents with no Team Lead above them -> "No team lead";
+      other roles (Health Manager, ...) -> one column per role.
     trend: bookings *created* in the range, per hour (1 day), day (<= 62
       days), week (<= 1 year) or month. Bookings that only fall in the range
       because of their scheduled date are reported as `scheduled_only`.
@@ -259,17 +263,29 @@ class DashboardChartsAPIView(APIView):
             df = dt = None
 
         # ---------------- by agent ----------------
-        # One sales person per booking: the first one assigned (a handful of
-        # old bookings have two). Null = unassigned.
+        # One person per booking: the first sales person assigned (a handful
+        # of old bookings have two); if none, the staff member who created it
+        # (e.g. a Health Manager); else the first staff member assigned.
+        # Null = no staff at all. COALESCE only runs the later subqueries for
+        # bookings without a sales person.
         Through = Booking.assigned_users.through
         first_sales = (
             Through.objects.filter(booking_id=OuterRef("pk"), user__role__name__in=SALES_ROLES)
             .order_by("id").values("user_id")[:1]
         )
+        creator = (
+            BookingActionTracker.objects.filter(
+                booking_id=OuterRef("pk"), action="create", user__role__isnull=False
+            ).order_by("created_at").values("user_id")[:1]
+        )
+        first_staff = (
+            Through.objects.filter(booking_id=OuterRef("pk"), user__role__isnull=False)
+            .order_by("id").values("user_id")[:1]
+        )
         agents = {}
         unassigned = _empty_bucket()
         for row in (
-            qs.annotate(agent_id=Subquery(first_sales))
+            qs.annotate(agent_id=Coalesce(Subquery(first_sales), Subquery(creator), Subquery(first_staff)))
             .order_by().values("agent_id", "status")
             .annotate(n=Count("id"), amt=Sum("final_amount"))
         ):
@@ -361,17 +377,26 @@ class DashboardChartsAPIView(APIView):
             trend["scheduled_only"] = in_range - sum(p["total"] for p in per.values())
 
         # ---------------- by team (Team Lead) ----------------
+        # sales people -> their Team Lead (id) or "No team lead" (None);
+        # everyone else -> one column per role ("role:<name>")
         teams = {}
         for r in rows:
-            tl = _team_lead_of(r["id"], staff)
-            t = teams.setdefault(tl, {**_empty_bucket(), "agents": 0})
+            if r["role"] in SALES_ROLES:
+                key = _team_lead_of(r["id"], staff)
+            else:
+                key = f"role:{r['role'] or 'Staff'}"
+            t = teams.setdefault(key, {**_empty_bucket(), "agents": 0})
             _merge(t, r)
             t["agents"] += 1
         by_team = []
-        for tl, b in teams.items():
-            u = staff.get(tl) if tl is not None else None
+        for key, b in teams.items():
+            if isinstance(key, str):
+                role = key[5:]
+                by_team.append({"id": None, "name": role, "role": role, "is_active": True, **b})
+                continue
+            u = staff.get(key) if key is not None else None
             by_team.append({
-                "id": tl,
+                "id": key,
                 "name": u["name"] if u else "No team lead",
                 "role": TEAM_LEAD_ROLE if u else None,
                 "is_active": bool(u and u["is_active"]),
