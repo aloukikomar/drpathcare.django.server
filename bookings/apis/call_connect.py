@@ -43,6 +43,16 @@ class CallConnectAPIView(APIView):
                 raise ValidationError({"enquiry_id": "Invalid enquiry"})
             to_number = enquiry.mobile
 
+        elif call_type == "lead":
+            from leads.services import visible_leads_for
+            lead_id = request.data.get("lead_id")
+            lead = None
+            if str(lead_id or "").isdigit():
+                lead = visible_leads_for(request.user).filter(id=lead_id).first()
+            if not lead:
+                raise ValidationError({"lead_id": "Invalid lead"})
+            to_number = lead.mobile
+
         elif call_type == "customer":
             user_id = request.data.get("user_id")
             user = User.objects.filter(id=user_id).first()

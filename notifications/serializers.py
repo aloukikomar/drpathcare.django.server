@@ -1,3 +1,4 @@
+from django.core.exceptions import ObjectDoesNotExist
 from rest_framework import serializers
 from .models import Notification
 from .models import Enquiry
@@ -29,10 +30,19 @@ class NotificationSerializer(serializers.ModelSerializer):
 class EnquirySerializer(serializers.ModelSerializer):
     # mobile = serializers.SerializerMethodField()
     agent_str = serializers.SerializerMethodField()
+    lead_id = serializers.SerializerMethodField()
 
     class Meta:
         model = Enquiry
         fields = "__all__"
+
+    def get_lead_id(self, obj):
+        # Reverse OneToOne (leads.Lead.enquiry) raises when no lead exists.
+        try:
+            lead = getattr(obj, "lead", None)
+        except ObjectDoesNotExist:
+            return None
+        return lead.id if lead else None
 
     def get_agent_str(self, obj):
         if obj.agent and obj.agent_id !=40:

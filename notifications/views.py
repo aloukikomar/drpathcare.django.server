@@ -95,7 +95,7 @@ class EnquiryViewSet(viewsets.ModelViewSet):
             return Enquiry.objects.none()
 
         # serializer reads agent + agent.role on every row
-        qs = Enquiry.objects.select_related("agent__role", "user").order_by("-created_at")
+        qs = Enquiry.objects.select_related("agent__role", "user", "lead").order_by("-created_at")
         if user.role.name != 'Admin':
             qs = qs.filter(agent = user)
 

@@ -158,6 +158,7 @@ INSTALLED_APPS = [
     'notifications',
     "content_management",
     "payments.apps.PaymentsConfig",
+    "leads",
     "storages",   # for boto3 if using django-storages
     # 'core',
 ]

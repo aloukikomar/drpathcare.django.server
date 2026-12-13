@@ -11,4 +11,5 @@ urlpatterns = [
     path("api/", include("notifications.urls")),
     path('api/', include('bookings.urls')),
     path("api/", include("payments.urls")),
+    path("api/", include("leads.urls")),
 ]
