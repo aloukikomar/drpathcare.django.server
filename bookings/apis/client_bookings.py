@@ -3,6 +3,8 @@ from rest_framework.response import Response
 from drpathcare.pagination import StandardResultsSetPagination
 from bookings.models import Booking, BookingActionTracker
 from bookings.serializers import ClientBookingSerializer
+from bookings.utils.time_slots import validate_time_slot
+from bookings.utils.dates import parse_request_date
 
 
 class ClientBookingViewSet(viewsets.ModelViewSet):
@@ -84,7 +86,8 @@ class ClientBookingViewSet(viewsets.ModelViewSet):
                     status=status.HTTP_400_BAD_REQUEST
                 )
 
-            booking.scheduled_date = new_date
+            new_slot = validate_time_slot(new_slot, current=booking.scheduled_time_slot)
+            booking.scheduled_date = parse_request_date(new_date, "scheduled_date")
             booking.scheduled_time_slot = new_slot
 
             # Reset booking status

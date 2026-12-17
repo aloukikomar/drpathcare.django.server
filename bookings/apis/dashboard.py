@@ -1,14 +1,16 @@
+import copy
 from datetime import datetime, timedelta
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
-from django.db.models import Count, OuterRef, Subquery, Sum
+from django.db.models import Count, F, OuterRef, Subquery, Sum
 from django.db.models.functions import Coalesce
 from django.db.models.functions import TruncDate, TruncHour, TruncMonth, TruncWeek
 from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.exceptions import ValidationError
 
 from bookings.models import Booking
 from bookings.models.booking_tracker import BookingActionTracker
@@ -68,12 +70,72 @@ REVENUE_COMPLETED_STATUSES = [
 ]
 
 
+def _date_range(request):
+    """(df, dt) from date_from/date_to, or (None, None) when either is missing."""
+    date_from = request.query_params.get("date_from")
+    date_to = request.query_params.get("date_to")
+    if not (date_from and date_to):
+        return None, None
+    return (
+        datetime.strptime(date_from, "%Y-%m-%d").date(),
+        datetime.strptime(date_to, "%Y-%m-%d").date(),
+    )
+
+
+def _booking_metrics(qs):
+    """
+    {total_bookings, booking_status_pie, revenue: {completed, potential}} for
+    a booking queryset (one GROUP BY status query).
+    completed = REVENUE_COMPLETED_STATUSES; potential = any other status
+    except open and cancelled.
+    """
+    rows = list(
+        qs
+        .order_by()
+        .values("status")
+        .annotate(count=Count("id"), amount=Sum("final_amount"))
+        .order_by("status")
+    )
+
+    total_bookings = 0
+    completed = Decimal("0.00")
+    potential = Decimal("0.00")
+    pie = []
+    for row in rows:
+        amount = row["amount"] or Decimal("0.00")
+        total_bookings += row["count"]
+        status = row["status"]
+        if status != "cancelled":
+            if status in REVENUE_COMPLETED_STATUSES:
+                completed += amount
+            elif status != "open":
+                potential += amount
+        pie.append({
+            "status": status,
+            "count": row["count"],
+            "amount": float(amount),
+        })
+    return {
+        "total_bookings": total_bookings,
+        "booking_status_pie": pie,
+        "revenue": {
+            "completed": float(completed),
+            "potential": float(potential),
+        },
+    }
+
+
 class DashboardAPIView(APIView):
     """
     GET /api/crm/dashboard/?date_from=&date_to=&staff_id=&scope=self|team
 
     Same response shape for every role. Bookings assigned to several people in
     the selected set are counted once (booking ids are selected first).
+
+    Top-level total_bookings / booking_status_pie / revenue count a booking
+    if it was created OR is scheduled in the range (legacy, unchanged).
+    by_date.created / by_date.scheduled give the same metrics by booking
+    date only and by visit date only. Without dates all three are all-time.
     """
     permission_classes = [IsAuthenticated]
 
@@ -102,39 +164,23 @@ class DashboardAPIView(APIView):
         # --------------------------------------------------
         # DATE FILTERS
         # --------------------------------------------------
-        bookings_qs = filter_booking_operational(bookings_qs, request)
+        scoped_bookings = bookings_qs
+        bookings_qs = filter_booking_operational(scoped_bookings, request)
         enquiries_qs = filter_created_only(enquiries_qs, request)
         incentives_qs = filter_created_only(incentives_qs, request)
 
-        # --------------------------------------------------
-        # STATUS PIE (one query); totals + revenue derived from it
-        # --------------------------------------------------
-        rows = list(
-            bookings_qs
-            .order_by()
-            .values("status")
-            .annotate(count=Count("id"), amount=Sum("final_amount"))
-            .order_by("status")
-        )
+        # Legacy (mixed: created OR scheduled in range). Kept unchanged for
+        # the mobile app and claude_connector, which read these keys.
+        legacy = _booking_metrics(bookings_qs)
 
-        total_bookings = 0
-        completed = Decimal("0.00")
-        potential = Decimal("0.00")
-        pie = []
-        for row in rows:
-            amount = row["amount"] or Decimal("0.00")
-            total_bookings += row["count"]
-            status = row["status"]
-            if status != "cancelled":
-                if status in REVENUE_COMPLETED_STATUSES:
-                    completed += amount
-                elif status != "open":
-                    potential += amount
-            pie.append({
-                "status": status,
-                "count": row["count"],
-                "amount": float(amount),
-            })
+        # Split: by booking (created) date and by visit (scheduled) date.
+        df, dt = _date_range(request)
+        if df and dt:
+            by_created = _booking_metrics(scoped_bookings.filter(created_in(df, dt)))
+            by_scheduled = _booking_metrics(scoped_bookings.filter(scheduled_date__range=(df, dt)))
+        else:
+            # No range: all three are the same all-time numbers.
+            by_created, by_scheduled = copy.deepcopy(legacy), copy.deepcopy(legacy)
 
         total_incentive = (
             incentives_qs.aggregate(total=Sum("amount"))["total"]
@@ -142,15 +188,18 @@ class DashboardAPIView(APIView):
         )
 
         return Response({
-            "total_bookings": total_bookings,
-            "booking_status_pie": pie,
-            "revenue": {
-                "completed": float(completed),
-                "potential": float(potential),
-            },
+            # --- legacy keys (mobile app / claude_connector): do not change ---
+            "total_bookings": legacy["total_bookings"],
+            "booking_status_pie": legacy["booking_status_pie"],
+            "revenue": legacy["revenue"],
             "pending_enquiries": enquiries_qs.count(),
             "total_incentive": float(total_incentive),
             "filter": staff_scope.as_filter_dict(),
+            # --- additive ---
+            "by_date": {
+                "created": by_created,
+                "scheduled": by_scheduled,
+            },
         })
 
 
@@ -239,6 +288,12 @@ class DashboardChartsAPIView(APIView):
     trend: bookings *created* in the range, per hour (1 day), day (<= 62
       days), week (<= 1 year) or month. Bookings that only fall in the range
       because of their scheduled date are reported as `scheduled_only`.
+
+    date_basis (optional): created | scheduled. Without it everything above
+    is unchanged ("mixed"). With it, by_agent / by_team / trend count only
+    bookings created in the range, or only bookings whose visit date is in
+    the range (trend then buckets on scheduled_date; a 1-day range gives one
+    daily bucket), and scheduled_only is 0. Response echoes `date_basis`.
     """
     permission_classes = [IsAuthenticated]
 
@@ -250,10 +305,13 @@ class DashboardChartsAPIView(APIView):
         staff_scope = resolve_staff_scope(request.user, request.query_params)
         user_ids = staff_scope.user_ids
 
+        basis = (request.query_params.get("date_basis") or "").strip() or "mixed"
+        if basis not in ("created", "scheduled", "mixed") or request.query_params.get("date_basis") == "mixed":
+            raise ValidationError({"date_basis": "Use created or scheduled."})
+
         qs = Booking.objects.all()
         if user_ids is not None:
             qs = qs.filter(id__in=Booking.objects.filter(assigned_users__in=user_ids).values("id"))
-        qs = filter_booking_operational(qs, request)
 
         today = timezone.localdate()
         try:
@@ -261,6 +319,15 @@ class DashboardChartsAPIView(APIView):
             dt = datetime.strptime(request.query_params.get("date_to") or "", "%Y-%m-%d").date()
         except ValueError:
             df = dt = None
+
+        if basis == "mixed":
+            # Legacy: created OR scheduled in range (unchanged).
+            qs = filter_booking_operational(qs, request)
+        elif df and dt:
+            if basis == "created":
+                qs = qs.filter(created_in(df, dt))
+            else:
+                qs = qs.filter(scheduled_date__range=(df, dt))
 
         # ---------------- by agent ----------------
         # One person per booking: the first sales person assigned (a handful
@@ -329,8 +396,11 @@ class DashboardChartsAPIView(APIView):
         trend = {"granularity": "day", "points": [], "scheduled_only": 0}
         if df and dt and df <= dt:
             days = (dt - df).days + 1
-            if days == 1:
+            if days == 1 and basis != "scheduled":
                 gran, trunc = "hour", TruncHour
+            elif days == 1:
+                # scheduled_date has no time of day: one daily bucket
+                gran, trunc = "day", TruncDate
             elif days <= 62:
                 gran, trunc = "day", TruncDate
             elif days <= 366:
@@ -338,10 +408,16 @@ class DashboardChartsAPIView(APIView):
             else:
                 gran, trunc = "month", TruncMonth
 
-            created = qs.filter(created_in(df, dt))
+            if basis == "scheduled":
+                # bucket on the visit date (a DateField: no time zone)
+                trend_qs = qs
+                bucket = F("scheduled_date") if trunc is TruncDate else trunc("scheduled_date")
+            else:
+                trend_qs = qs.filter(created_in(df, dt)) if basis == "mixed" else qs
+                bucket = trunc("created_at", tzinfo=IST) if trunc is not TruncDate else trunc("created_at")
             per = {}
             for row in (
-                created.annotate(b=trunc("created_at", tzinfo=IST) if trunc is not TruncDate else trunc("created_at"))
+                trend_qs.annotate(b=bucket)
                 .order_by().values("b", "status")
                 .annotate(n=Count("id"), amt=Sum("final_amount"))
             ):
@@ -373,8 +449,9 @@ class DashboardChartsAPIView(APIView):
             for k in keys:
                 trend["points"].append({"bucket": k.isoformat(), **per.get(k, _empty_bucket())})
             trend["granularity"] = gran
-            in_range = sum(r["total"] for r in rows) + unassigned["total"]
-            trend["scheduled_only"] = in_range - sum(p["total"] for p in per.values())
+            if basis == "mixed":
+                in_range = sum(r["total"] for r in rows) + unassigned["total"]
+                trend["scheduled_only"] = in_range - sum(p["total"] for p in per.values())
 
         # ---------------- by team (Team Lead) ----------------
         # sales people -> their Team Lead (id) or "No team lead" (None);
@@ -417,4 +494,5 @@ class DashboardChartsAPIView(APIView):
             "unassigned": unassigned if unassigned["total"] else None,
             "trend": trend,
             "filter": staff_scope.as_filter_dict(),
+            "date_basis": basis,
         })

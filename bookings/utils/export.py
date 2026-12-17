@@ -19,6 +19,7 @@ EXPORT_SPINE = {
     "Created By": {"from": "serializer", "get": "created_by_str"},
     "Scheduled Date": {"from": "serializer", "get": "scheduled_date"},
     "Scheduled Time Slot": {"from": "serializer", "get": "scheduled_time_slot"},
+    "Follow-up Date": {"from": "serializer", "get": "follow_up_date"},
     "Location": {"from": "serializer", "get": "location_str"},
     "Address Str": {"from": "serializer", "get": "address_str"},
     "Test Count": {"from": "serializer", "get": "total_tests"},

@@ -4,3 +4,4 @@ from .booking_tracker import *
 from .cart import *
 from .coupons import *
 from .booking_document import *
+from .time_slot import *

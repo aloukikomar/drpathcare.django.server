@@ -30,8 +30,36 @@ from bookings.services.bulk_actions import (
     run_bulk_action,
 )
 from rest_framework.exceptions import PermissionDenied
+from bookings.utils.dates import parse_request_date, today_ist
+from bookings.utils.time_slots import validate_time_slot
 
 logger = logging.getLogger(__name__)
+
+
+def _short_date(d):
+    return f"{d.day} {d.strftime('%b')}" if d else "—"
+
+
+def apply_update_follow_up(booking, raw_value, remarks):
+    """
+    Hand-set follow-up date (PATCH action update_follow_up). Must be between
+    today (IST) and the visit date; not allowed once the visit has passed.
+    Saves only follow_up_date and returns the tracker note.
+    """
+    today = today_ist()
+    new_date = parse_request_date(raw_value, "follow_up_date")
+    visit = booking.scheduled_date
+    if visit is not None and visit < today:
+        raise ValidationError({"follow_up_date": "Visit date has passed — reschedule the booking instead."})
+    if new_date < today:
+        raise ValidationError({"follow_up_date": "Can't be in the past."})
+    if visit is not None and new_date > visit:
+        raise ValidationError({"follow_up_date": f"Must be on or before the visit date ({_short_date(visit)})."})
+
+    old = booking.follow_up_date
+    booking.follow_up_date = new_date
+    booking.save(update_fields=["follow_up_date"])
+    return f"Follow-up date {_short_date(old)} → {_short_date(new_date)}. {remarks}".strip()
 
 
 class BookingViewSet(viewsets.ModelViewSet):
@@ -205,8 +233,10 @@ class BookingViewSet(viewsets.ModelViewSet):
             if not new_date or not new_time:
                 raise ValidationError({"schedule": "Both date and time are required."})
 
-            booking.scheduled_date = new_date
-            booking.scheduled_time_slot = new_time
+            booking.scheduled_time_slot = validate_time_slot(
+                new_time, current=booking.scheduled_time_slot
+            )
+            booking.scheduled_date = parse_request_date(new_date, "scheduled_date")
             booking.status = 'open'
             booking.save(update_fields=["scheduled_date", "scheduled_time_slot","status"])
 
@@ -309,6 +339,10 @@ class BookingViewSet(viewsets.ModelViewSet):
 
             action = "update_discounts"
 
+
+        # === 7️⃣ Follow-up date (anyone who can open the booking) ===
+        elif action_type == "update_follow_up":
+            remarks = apply_update_follow_up(booking, data.get("follow_up_date"), remarks)
 
         elif action_type == "add_remark":
             pass

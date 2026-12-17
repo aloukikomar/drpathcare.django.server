@@ -1,4 +1,6 @@
-from bookings.utils.dates import created_or_scheduled_in
+from datetime import timedelta
+from bookings.utils.dates import BOOKING_DATE_FIELDS, booking_date_in, today_ist
+from rest_framework.exceptions import ValidationError
 from rest_framework import viewsets, permissions, filters
 from drpathcare.pagination import StandardResultsSetPagination
 from bookings.models import Booking
@@ -13,6 +15,27 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from bookings.utils.export import generate_booking_excel_and_email
 from bookings.utils.staff_scope import resolve_staff_scope
+
+# Bookings not yet collected (follow-up calls only make sense for these).
+# Values as stored: role-derived statuses come from agent assignment.
+PRE_COLLECTION_STATUSES = ["open", "rescheduled", "verified", "root_manager", "phlebo"]
+
+FOLLOW_UP_VALUES = ("today", "tomorrow", "overdue")
+
+
+def follow_up_filter(qs, value, today=None):
+    """follow_up=today|tomorrow|overdue (overdue = last 7 days), not-yet-collected only."""
+    today = today or today_ist()
+    if value == "today":
+        qs = qs.filter(follow_up_date=today)
+    elif value == "tomorrow":
+        qs = qs.filter(follow_up_date=today + timedelta(days=1))
+    elif value == "overdue":
+        qs = qs.filter(follow_up_date__range=(today - timedelta(days=7), today - timedelta(days=1)))
+    else:
+        raise ValidationError({"follow_up": "Use today, tomorrow or overdue."})
+    return qs.filter(status__in=PRE_COLLECTION_STATUSES)
+
 
 def _assigned_to(user_ids):
     """Bookings assigned to any of `user_ids`, as an id subquery (no JOIN, so no DISTINCT needed)."""
@@ -50,11 +73,11 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
         "user__last_name",
         "user__mobile",
     ]
-    ordering_fields = ["created_at","scheduled_date","initial_amount", "final_amount", "status","payment_status","address__location__city","user__first_name"]
+    ordering_fields = ["created_at","scheduled_date","follow_up_date","initial_amount", "final_amount", "status","payment_status","address__location__city","user__first_name"]
 
     
 
-    def filtered_bookings(self, params, *, include_location: bool = True):
+    def filtered_bookings(self, params, *, include_location: bool = True, date_field: str | None = None):
         """
         Bookings visible to the requester with the list's filters applied
         (status, payment, user, staff/team, incentive, date range, and - unless
@@ -75,6 +98,11 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
 
         date_from = params.get("date_from")
         date_to = params.get("date_to")
+        follow_up = (params.get("follow_up") or "").strip().lower()
+        if date_field is None:
+            date_field = (params.get("date_field") or "all").strip().lower()
+        if date_field not in BOOKING_DATE_FIELDS:
+            raise ValidationError({"date_field": "Use all, follow_up, created or scheduled."})
 
         assigned_ids = user.get_assigned_users
 
@@ -130,14 +158,21 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
 
         
         # ----------------------------------
-        # ✅ DATE RANGE FILTER
-        # Applies to created_at OR scheduled_date
+        # Follow-up filter (today | tomorrow | overdue). While it's set the
+        # date range is ignored (the follow-up date is the range).
+        # ----------------------------------
+        if follow_up:
+            return follow_up_filter(qs, follow_up)
+
+        # ----------------------------------
+        # ✅ DATE RANGE FILTER - date_field picks which date it applies to:
+        # all (default: made, visit or follow-up date), created, scheduled, follow_up
         # ----------------------------------
         if date_from and date_to:
             df = datetime.strptime(date_from, "%Y-%m-%d").date()
             dt = datetime.strptime(date_to, "%Y-%m-%d").date()
 
-            qs = qs.filter(created_or_scheduled_in(df, dt))
+            qs = qs.filter(booking_date_in(df, dt, date_field))
         return qs
 
     def get_queryset(self):
@@ -181,6 +216,20 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
             )
             .order_by("-created_at")
         )
+
+    @action(detail=False, methods=["get"], url_path="date-counts")
+    def date_counts(self, request):
+        """
+        Count per date tab for the current list filters (same params as the
+        list; date_field itself is ignored): {"all", "follow_up", "created", "scheduled"}.
+        """
+        if not request.user.role:
+            return Response({k: 0 for k in BOOKING_DATE_FIELDS})
+        out = {}
+        for key in BOOKING_DATE_FIELDS:
+            qs = self.filtered_bookings(request.query_params, date_field=key)
+            out[key] = filters.SearchFilter().filter_queryset(request, qs, self).count()
+        return Response(out)
 
     @action(detail=False, methods=["get"], url_path="locations")
     def locations(self, request):

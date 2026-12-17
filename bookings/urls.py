@@ -2,6 +2,7 @@
 from rest_framework.routers import DefaultRouter
 from django.urls import path, include
 from .views import BookingPublicDetailView
+from bookings.apis.time_slots import TimeSlotListAPIView
 from bookings.apis import (
     BookingViewSet,
     BookingItemViewSet,
@@ -55,6 +56,8 @@ router.register(r'coupon-redemptions', CouponRedemptionViewSet, basename='coupon
 urlpatterns = [
     path('', include(router.urls)),
     path("calls/connect/", CallConnectAPIView.as_view()),
+    # Public: active visit time slots for the CRM / website dropdowns
+    path("time-slots/", TimeSlotListAPIView.as_view(), name="time-slots"),
     path(
         'crm/dashboard/',
         DashboardAPIView.as_view(),

@@ -10,6 +10,7 @@ from bookings.models import Booking, BookingItem, BookingActionTracker
 from bookings.serializers import BookingSerializer
 from bookings.serializers import BookingBulkUpdateSerializer
 from bookings.utils.calculations import get_booking_calculations
+from bookings.utils.time_slots import validate_time_slot
 
 
 
@@ -145,7 +146,9 @@ class BookingBulkUpdateViewSet(GenericViewSet):
                 )
 
             booking.scheduled_date = date
-            booking.scheduled_time_slot = slot
+            booking.scheduled_time_slot = validate_time_slot(
+                slot, current=booking.scheduled_time_slot
+            )
             booking.status = "rescheduled"
 
         booking.save()

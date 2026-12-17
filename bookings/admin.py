@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import Booking, BookingItem, BookingActionTracker, Cart, CartItem, Coupon, CouponRedemption
+from .models import Booking, BookingItem, BookingActionTracker, Cart, CartItem, Coupon, CouponRedemption, TimeSlot
 
 class BookingItemInline(admin.TabularInline):
     model = BookingItem
@@ -75,3 +75,41 @@ class CouponAdmin(admin.ModelAdmin):
 class CouponRedemptionAdmin(admin.ModelAdmin):
     list_display = ("coupon", "user", "booking", "used_at")
     search_fields = ("coupon__code", "user__email", "booking__id")
+
+
+@admin.register(TimeSlot)
+class TimeSlotAdmin(admin.ModelAdmin):
+    """
+    Bookings store the slot label as text, so a slot is never edited or
+    deleted once created. To change a slot, add a new one and deactivate the
+    old one. Switch a whole set (filter by duration) with the actions.
+    """
+    list_display = ("label", "start_time", "end_time", "duration_minutes", "is_active", "sort_order")
+    list_editable = ("is_active", "sort_order")
+    list_filter = ("duration_minutes", "is_active")
+    search_fields = ("label",)
+    actions = ("activate_selected", "deactivate_selected")
+    fieldsets = (
+        (None, {
+            "fields": ("label", "start_time", "end_time", "duration_minutes", "is_active", "sort_order"),
+            "description": "To change a slot, add a new one and deactivate the old one.",
+        }),
+    )
+
+    def get_readonly_fields(self, request, obj=None):
+        if obj is not None and obj.pk:
+            return ("label", "start_time", "end_time", "duration_minutes")
+        return ("duration_minutes",)
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    @admin.action(description="Activate selected")
+    def activate_selected(self, request, queryset):
+        n = queryset.update(is_active=True)
+        self.message_user(request, f"{n} slot(s) activated.")
+
+    @admin.action(description="Deactivate selected")
+    def deactivate_selected(self, request, queryset):
+        n = queryset.update(is_active=False)
+        self.message_user(request, f"{n} slot(s) deactivated.")

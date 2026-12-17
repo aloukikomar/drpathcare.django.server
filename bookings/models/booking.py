@@ -113,6 +113,12 @@ class Booking(models.Model):
         help_text="Example: '6-8 AM', '10-12 AM', or custom text"
     )
 
+    # Day staff should call the customer before the visit. Defaults to the
+    # day before scheduled_date (clamped to [today, scheduled_date]) and is
+    # recomputed whenever scheduled_date changes, unless it was set by hand
+    # in the same save. See save() / bookings.utils.dates.default_follow_up.
+    follow_up_date = models.DateField(null=True, blank=True, db_index=True)
+
     remarks = models.TextField(blank=True, null=True)
 
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
@@ -120,3 +126,48 @@ class Booking(models.Model):
 
     def __str__(self):
         return f"Booking {self.id} ({self.user})"
+
+    # ------------------------------------------------------------------
+    # follow_up_date sync
+    # ------------------------------------------------------------------
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        instance = super().from_db(db, field_names, values)
+        # __dict__.get: deferred fields (.only()/.defer()) aren't loaded.
+        instance._loaded_scheduled_date = instance.__dict__.get("scheduled_date")
+        instance._loaded_follow_up_date = instance.__dict__.get("follow_up_date")
+        return instance
+
+    def _sync_follow_up_date(self, update_fields):
+        from bookings.utils.dates import default_follow_up, today_ist
+
+        field = self._meta.get_field("scheduled_date")
+        # Views assign the raw request string ("2026-12-18"); normalise it.
+        if isinstance(self.__dict__.get("scheduled_date"), str):
+            self.scheduled_date = field.to_python(self.scheduled_date)
+
+        if update_fields is not None and "scheduled_date" not in update_fields:
+            return update_fields
+
+        if self._state.adding:
+            if self.follow_up_date is None:
+                self.follow_up_date = default_follow_up(self.scheduled_date, today_ist())
+        elif "scheduled_date" in self.__dict__:
+            loaded_sched = getattr(self, "_loaded_scheduled_date", None)
+            loaded_follow = getattr(self, "_loaded_follow_up_date", None)
+            known = hasattr(self, "_loaded_scheduled_date")
+            if known and self.scheduled_date != loaded_sched and self.follow_up_date == loaded_follow:
+                self.follow_up_date = default_follow_up(self.scheduled_date, today_ist())
+
+        if update_fields is not None:
+            update_fields = set(update_fields) | {"follow_up_date"}
+        return update_fields
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get("update_fields")
+        new_fields = self._sync_follow_up_date(update_fields)
+        if update_fields is not None:
+            kwargs["update_fields"] = new_fields
+        super().save(*args, **kwargs)
+        self._loaded_scheduled_date = self.__dict__.get("scheduled_date")
+        self._loaded_follow_up_date = self.__dict__.get("follow_up_date")

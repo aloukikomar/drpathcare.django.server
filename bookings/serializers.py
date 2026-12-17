@@ -11,6 +11,7 @@ from users.serializers import (
 from users.utils import mask_mobile, should_mask_mobile_for
 from lab.serializers import LabTestSerializer, ProfileSerializer, PackageSerializer
 from bookings.utils.s3_utils import PresignedFileURLField
+from bookings.utils.time_slots import validate_time_slot
 
 
 
@@ -103,6 +104,7 @@ class BookingFastListSerializer(serializers.ModelSerializer):
             "created_at",
             "scheduled_date",
             "scheduled_time_slot",
+            "follow_up_date",
             "payment_count",
             "document_count",
             "assigned_users",
@@ -305,7 +307,7 @@ class BookingSerializer(serializers.ModelSerializer):
             "coupon", "coupon_code","coupon_detail", "discount_amount", "coupon_discount", "admin_discount",
             "base_total", "offer_total", "final_amount", "total_savings","initial_amount",
             "status","customer_status", "payment_status", "payment_method",
-            "scheduled_date", "scheduled_time_slot", "remarks",
+            "scheduled_date", "scheduled_time_slot", "follow_up_date", "remarks",
             "items", "create_items", "actions","payment_count",
             "document_count","view_stack","team",
             "created_at", "updated_at", "user_detail",
@@ -313,7 +315,21 @@ class BookingSerializer(serializers.ModelSerializer):
         read_only_fields = [
             "id","ref_id", "base_total", "offer_total", "final_amount", "total_savings",
             "created_at", "updated_at",
+            # Set automatically from scheduled_date; changed only via the
+            # update_follow_up action on PATCH /api/bookings/<id>/.
+            "follow_up_date",
         ]
+
+    def validate_scheduled_time_slot(self, value):
+        # Empty/None = no slot (unchanged behaviour); any text must be a known
+        # TimeSlot label (active or inactive) unless it's the stored value.
+        if value is None or not str(value).strip():
+            return value
+        current = self.instance.scheduled_time_slot if self.instance is not None else None
+        try:
+            return validate_time_slot(value, current=current)
+        except serializers.ValidationError:
+            raise serializers.ValidationError("Unknown time slot.")
 
     def get_view_stack(self,obj):
         return [i.full_name + " - " + i.role.name  for i in obj.assigned_users.all()]
