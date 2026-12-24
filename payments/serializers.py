@@ -40,6 +40,17 @@ class BookingPaymentSerializer(serializers.ModelSerializer):
             "file_url",
         ]
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        # Customers read their own payments here (website account page). The
+        # payment's `user` is often the staff member who recorded it: don't
+        # hand a customer that staff profile (mobile, role, manager).
+        from users.permissions import is_staff_user
+        request = self.context.get("request")
+        if not is_staff_user(getattr(request, "user", None)):
+            data.pop("user_detail", None)
+        return data
+
 
 class AgentIncentiveSerializer(serializers.ModelSerializer):
     agent_name = serializers.SerializerMethodField()
@@ -59,6 +70,11 @@ class AgentIncentiveSerializer(serializers.ModelSerializer):
             "remark",
             "created_at",
         ]
+
+    def validate_booking(self, booking):
+        if booking is not None and not booking.is_active:
+            raise serializers.ValidationError("Booking is deactivated; restore it first.")
+        return booking
 
     def get_agent_name(self, obj):
         full = f"{obj.agent.first_name} {obj.agent.last_name}".strip()
@@ -80,6 +96,8 @@ class AgentIncentiveBatchCreateSerializer(serializers.Serializer):
             booking = Booking.objects.get(id=booking_id)
         except Booking.DoesNotExist:
             raise serializers.ValidationError({"booking": "Invalid booking ID"})
+        if not booking.is_active:
+            raise serializers.ValidationError({"booking": "Booking is deactivated; restore it first."})
 
         agent_ids = []
         total_amount = 0

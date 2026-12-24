@@ -11,17 +11,20 @@ from bookings.serializers import BookingSerializer
 from bookings.serializers import BookingBulkUpdateSerializer
 from bookings.utils.calculations import get_booking_calculations
 from bookings.utils.time_slots import validate_time_slot
+from users.permissions import IsStaffUser
 
 
 
 class BookingBulkUpdateViewSet(GenericViewSet):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsStaffUser]
     serializer_class = BookingBulkUpdateSerializer
     queryset = Booking.objects.all()
 
     @transaction.atomic
     def partial_update(self, request, pk=None):
         booking = self.get_object()
+        if not booking.is_active:
+            raise ValidationError({"detail": "Booking is deactivated; restore it first."})
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 

@@ -12,10 +12,11 @@ from users.models import User
 from bookings.models import Booking
 from notifications.models import Enquiry
 from notifications.utils.whatsapp_utils import send_whatsapp_template
+from users.permissions import IsStaffUser
 
 
 class CallConnectAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsStaffUser]
 
     def post(self, request):
         call_type = request.data.get("call_type")
@@ -34,6 +35,8 @@ class CallConnectAPIView(APIView):
             booking = Booking.objects.filter(id=booking_id).first()
             if not booking:
                 raise ValidationError({"booking_id": "Invalid booking"})
+            if not booking.is_active:
+                raise ValidationError({"booking_id": "Booking is deactivated"})
             to_number = booking.user.mobile
 
         elif call_type == "enquiry":
@@ -65,12 +68,16 @@ class CallConnectAPIView(APIView):
             booking = Booking.objects.filter(id=booking_id).first()
             if not booking:
                 raise ValidationError({"booking_id": "Invalid booking"})
+            if not booking.is_active:
+                raise ValidationError({"booking_id": "Booking is deactivated"})
             to_number = booking.user.mobile
         elif call_type == "whatsapp":
             booking_id = request.data.get("booking_id")
             booking = Booking.objects.filter(id=booking_id).first()
             if not booking:
                 raise ValidationError({"booking_id": "Invalid booking"})
+            if not booking.is_active:
+                raise ValidationError({"booking_id": "Booking is deactivated"})
             booking_user = booking.user
             send_whatsapp_template(user=booking_user,template_name="welcome")
             return Response(

@@ -13,6 +13,7 @@ from rest_framework import status
 from users.models import User
 from datetime import datetime
 from django.utils.timezone import make_aware
+from users.permissions import IsStaffUser
 
 
 class NotificationViewSet(viewsets.ModelViewSet):
@@ -20,7 +21,7 @@ class NotificationViewSet(viewsets.ModelViewSet):
     # on every row (was one extra query per row).
     queryset = Notification.objects.select_related("recipient")
     serializer_class = NotificationSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsStaffUser]
     pagination_class = StandardResultsSetPagination
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = [
@@ -84,7 +85,7 @@ class EnquiryViewSet(viewsets.ModelViewSet):
         # (get_queryset then limits it to CRM staff).
         if self.action == "create":
             return [AllowAny()]
-        return [IsAuthenticated()]
+        return [IsStaffUser()]
     ordering_fields = ["id","name","created_at"]
 
     def get_queryset(self):

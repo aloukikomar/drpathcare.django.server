@@ -1,7 +1,9 @@
+from django.db import transaction
+from django.db.models import Prefetch
 from rest_framework import viewsets, permissions, filters, status
 from rest_framework.response import Response
 from drpathcare.pagination import StandardResultsSetPagination
-from bookings.models import Booking, BookingActionTracker
+from bookings.models import Booking, BookingActionTracker, BookingDocument
 from bookings.serializers import ClientBookingSerializer
 from bookings.utils.time_slots import validate_time_slot
 from bookings.utils.dates import parse_request_date
@@ -17,11 +19,19 @@ class ClientBookingViewSet(viewsets.ModelViewSet):
     - POST disabled (checkout creates bookings)
     - PUT disabled
     """
-    queryset = Booking.objects.all().select_related(
+    # Admin-deactivated bookings (and removed documents) don't exist for the
+    # customer: list skips them, retrieve / PATCH give 404.
+    queryset = Booking.objects.active().select_related(
         "address", "coupon"
-    ).prefetch_related("items", "payments", "documents")
+    ).prefetch_related(
+        "items", "payments",
+        Prefetch("documents", queryset=BookingDocument.objects.filter(is_active=True)),
+    )
 
     serializer_class = ClientBookingSerializer
+    # Read + PATCH (reschedule / cancel) only: no PUT, and no DELETE (a
+    # customer could otherwise hard-delete their own booking and its history).
+    http_method_names = ["get", "patch", "head", "options"]
     permission_classes = [permissions.IsAuthenticated]
     pagination_class = StandardResultsSetPagination
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
@@ -58,6 +68,9 @@ class ClientBookingViewSet(viewsets.ModelViewSet):
     # ------------------------------
     # PATCH Handler for Client Actions
     # ------------------------------
+    # Atomic so the reschedule / cancel tracker row claims the status change
+    # (bookings.services.status_journal) instead of a duplicate System row.
+    @transaction.atomic
     def partial_update(self, request, *args, **kwargs):
         booking = self.get_object()
         user = request.user

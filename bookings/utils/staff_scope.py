@@ -15,11 +15,17 @@ Concepts
 - `staff_id` + `scope` ("self" | "team") pick whose data to show:
     self -> [staff_id]
     team -> staff_id + all staff descendants (regardless of that person's role)
+- Bookings (staff_bookings_q):
+    team -> bookings assigned to anyone in the team
+    self -> bookings assigned to the person and to nobody below them
+            ("not passed down"); same as before for people with no staff
+            under them.
 """
 from dataclasses import dataclass
 from typing import Iterable, List, Optional, Set
 
 from django.contrib.auth import get_user_model
+from django.db.models import Q
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
 SCOPE_SELF = "self"
@@ -109,6 +115,8 @@ class StaffScope:
     staff_id: Optional[int]
     scope: Optional[str]
     label: str
+    # staff below staff_id (any depth); None when there is no restriction
+    descendant_ids: Optional[List[int]] = None
 
     def as_filter_dict(self):
         return {"staff_id": self.staff_id, "scope": self.scope, "label": self.label}
@@ -147,25 +155,49 @@ def resolve_staff_scope(viewer, params, default_to_viewer_team: bool = True) -> 
     target = check_staff_visible(viewer, staff_id, visible)
     name = display_name(target)
 
-    if scope == SCOPE_SELF:
-        return StaffScope(user_ids=[staff_id], staff_id=staff_id, scope=SCOPE_SELF, label=name)
-
     if visible is not None and staff_id == viewer.id:
-        ids = visible  # already self + all descendants
+        descendants = set(visible) - {staff_id}  # visible = self + all descendants
     else:
-        ids = {staff_id} | get_descendant_ids([staff_id])
+        descendants = get_descendant_ids([staff_id])
+    descendant_ids = sorted(descendants)
 
+    # Self for someone with staff under them = bookings not passed down.
     # A "team" with nobody under the person is just that person — report it
     # as self so the label doesn't read "<Name>'s team" for an agent.
-    if set(ids) == {staff_id}:
-        return StaffScope(user_ids=[staff_id], staff_id=staff_id, scope=SCOPE_SELF, label=name)
+    if scope == SCOPE_SELF or not descendants:
+        return StaffScope(
+            user_ids=[staff_id], staff_id=staff_id, scope=SCOPE_SELF,
+            label=f"{name} (not passed down)" if descendants else name,
+            descendant_ids=descendant_ids,
+        )
 
     return StaffScope(
-        user_ids=sorted(ids),
+        user_ids=sorted({staff_id} | descendants),
         staff_id=staff_id,
         scope=SCOPE_TEAM,
         label=f"{name}'s team",
+        descendant_ids=descendant_ids,
     )
+
+
+def staff_bookings_q(scope: StaffScope) -> Q:
+    """
+    Booking filter for a resolved scope (id subqueries: no JOIN, no DISTINCT).
+      no restriction -> Q()
+      team           -> assigned to anyone in user_ids
+      self           -> assigned to staff_id and to nobody below them
+    """
+    from bookings.models import Booking
+
+    if scope.user_ids is None:
+        return Q()
+    Through = Booking.assigned_users.through
+    if scope.scope == SCOPE_TEAM:
+        return Q(id__in=Through.objects.filter(user_id__in=scope.user_ids).values("booking_id"))
+    q = Q(id__in=Through.objects.filter(user_id=scope.staff_id).values("booking_id"))
+    if scope.descendant_ids:
+        q &= ~Q(id__in=Through.objects.filter(user_id__in=scope.descendant_ids).values("booking_id"))
+    return q
 
 
 def build_staff_options(viewer) -> dict:

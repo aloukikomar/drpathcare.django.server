@@ -468,3 +468,455 @@ class DashboardSplitTests(BookingAPITestBase):
         r = self.charts(date_basis="visit")
         self.assertEqual(r.status_code, 400)
         self.assertEqual(r.json(), {"date_basis": "Use created or scheduled."})
+
+
+# ==========================================================================
+# Direct-report crediting + "Self = not passed down"
+# (PLAN_direct_report_view.md, BE-1..BE-4)
+# ==========================================================================
+class DirectReportTests(BookingAPITestBase):
+    """
+    Tree:  admin ─┬─ rm (Root Manager) ─┬─ p1 (Phlebo)
+                  │                     ├─ p2 (Phlebo, inactive)
+                  │                     └─ kam (Phlebo) ── p3 (Phlebo)
+                  └─ out (Phlebo)
+    self.agent (no parent) is on every booking via make_booking: outside
+    rm's branch, so always ignored for rm.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        r_rm = Role.objects.create(name="Root Manager")
+        r_ph = Role.objects.create(name="Phlebo")
+        mk = lambda name, role, parent, **kw: User.objects.create(
+            mobile=next_mobile(), first_name=name, role=role, parent=parent, **kw)
+        cls.rm = mk("Nishant", r_rm, cls.admin)
+        cls.p1 = mk("Mani", r_ph, cls.rm)
+        cls.p2 = mk("Old", r_ph, cls.rm, is_active=False)
+        cls.kam = mk("Kamlesh", r_ph, cls.rm)
+        cls.p3 = mk("Sub", r_ph, cls.kam)
+        cls.out = mk("Outer", r_ph, cls.admin)
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch("rest_framework.throttling.SimpleRateThrottle.allow_request", return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
+        rm, p1, p2, kam, p3, out = self.rm, self.p1, self.p2, self.kam, self.p3, self.out
+        self.b = {}
+        for key, people, status, amt in [
+            ("rm_only", [rm], "payment_collected", "100"),
+            ("p1", [rm, p1], "phlebo", "200"),
+            ("deep", [rm, kam, p3], "payment_collected", "300"),   # p3 deepest -> kam's bucket
+            ("inactive", [rm, p2], "open", "400"),
+            ("tie", [p1, kam], "phlebo", "500"),                   # same depth -> last assigned (kam)
+            ("out_only", [out], "open", "600"),                    # not in rm's team
+            ("rm_out", [rm, out], "cancelled", "700"),            # out ignored -> rm's own
+        ]:
+            bk = self.make_booking(self.today, status=status, final_amount=Decimal(amt))
+            for u in people:
+                bk.assigned_users.add(u)   # one add per user: assignment-row ids in this order
+            self.b[key] = bk
+        self.day = {"date_from": self.today.isoformat(), "date_to": self.today.isoformat()}
+
+    def get(self, path, viewer=None, **params):
+        r = self.as_user(viewer or self.admin).get(path, params)
+        return r
+
+    def dash(self, **params):
+        r = self.get("/api/crm/dashboard/", **params)
+        self.assertEqual(r.status_code, 200, r.content)
+        return r.json()
+
+    def charts(self, **params):
+        r = self.get("/api/crm/dashboard/charts/", **params)
+        self.assertEqual(r.status_code, 200, r.content)
+        return r.json()
+
+    # ---------------- BE-2 helpers ----------------
+    def test_attribution_helpers(self):
+        from bookings.utils.branch_attribution import (
+            branch_depths, deepest_assignees, load_staff_tree, self_label, top_report_map,
+        )
+        tree = load_staff_tree()
+        rm, kam = self.rm.id, self.kam.id
+        depths = branch_depths(tree, rm)
+        self.assertEqual(depths, {rm: 0, self.p1.id: 1, self.p2.id: 1, kam: 1, self.p3.id: 2})
+        self.assertEqual(top_report_map(tree, rm)[self.p3.id], kam)  # second level rolls up
+        got = deepest_assignees(Booking.objects.all(), rm, tree)
+        self.assertEqual(got[self.b["deep"].id], self.p3.id)         # deepest wins
+        self.assertEqual(got[self.b["tie"].id], kam)                 # tie -> most recently assigned
+        self.assertEqual(got[self.b["rm_out"].id], rm)               # outsider ignored
+        self.assertEqual(got[self.b["rm_only"].id], rm)              # X alone -> self
+        self.assertEqual(got[self.b["inactive"].id], self.p2.id)     # inactive still credited
+        self.assertNotIn(self.b["out_only"].id, got)
+        self.assertEqual(self_label(tree, rm), "Nishant — no phlebo assigned")
+        self.assertEqual(self_label(tree, self.admin.id), "Ad — not passed down")  # mixed roles
+
+    # ---------------- BE-1 Self rule ----------------
+    def test_self_rule_dashboard(self):
+        team = self.dash(staff_id=self.rm.id, scope="team", **self.day)
+        own = self.dash(staff_id=self.rm.id, scope="self", **self.day)
+        self.assertEqual(team["by_date"]["created"]["total_bookings"], 6)
+        self.assertEqual(team["filter"]["label"], "Nishant's team")
+        self.assertEqual(own["by_date"]["created"]["total_bookings"], 2)  # rm_only + rm_out
+        self.assertEqual(own["total_bookings"], 2)
+        self.assertEqual(own["by_date"]["created"]["revenue"]["completed"], 100.0)
+        self.assertEqual(own["filter"], {"staff_id": self.rm.id, "scope": "self",
+                                         "label": "Nishant (not passed down)"})
+
+    def test_self_rule_list_and_date_counts(self):
+        q = {"staff_id": self.rm.id, "scope": "self", "date_field": "created", **self.day}
+        r = self.get("/api/bookings-list/", **q)
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual({x["id"] for x in r.json()["results"]},
+                         {str(self.b["rm_only"].id), str(self.b["rm_out"].id)})
+        dc = self.get("/api/bookings-list/date-counts/", **q).json()
+        self.assertEqual(dc["created"], 2)
+        self.assertEqual(self.get("/api/bookings-list/", **{**q, "scope": "team"}).json()["count"], 6)
+
+    def test_export_uses_same_filter(self):
+        with mock.patch("bookings.apis.fast_booking.generate_booking_excel_and_email") as gen:
+            r = self.get("/api/bookings-list/export/", staff_id=self.rm.id, scope="self", **self.day)
+        self.assertLess(r.status_code, 400, r.content)
+        qs = gen.call_args[0][0]
+        self.assertEqual({b.id for b in qs}, {self.b["rm_only"].id, self.b["rm_out"].id})
+
+    def test_self_without_staff_below_unchanged(self):
+        # A phlebo with nobody under them: self = every booking they're on;
+        # team collapses to self with the plain name as label.
+        for scope in ("self", "team"):
+            d = self.dash(staff_id=self.p1.id, scope=scope)
+            self.assertEqual(d["total_bookings"], 2)
+            self.assertEqual(d["filter"], {"staff_id": self.p1.id, "scope": "self", "label": "Mani"})
+            self.assertIsNone(self.charts(staff_id=self.p1.id, scope=scope)["by_report"])
+
+    def test_admin_all_staff_unchanged(self):
+        d = self.dash(**self.day)
+        self.assertEqual(d["total_bookings"], 7)
+        self.assertEqual(d["filter"]["label"], "All staff")
+        c = self.charts(**self.day)
+        self.assertIsNone(c["by_report"])
+        self.assertIsNone(c["by_member"])
+        self.assertEqual(sum(x["total"] for x in c["by_agent"]), 7)
+        self.assertEqual(self.get("/api/bookings-list/", **self.day).json()["count"], 7)
+
+    def test_no_params_non_admin_is_team(self):
+        # The mobile app's request: no staff params -> viewer's team, unchanged.
+        d = self.as_user(self.rm).get("/api/crm/dashboard/").json()
+        self.assertEqual(d["total_bookings"], 6)
+        self.assertEqual(d["filter"]["scope"], "team")
+
+    def test_outside_tree_forbidden(self):
+        for path in ("/api/crm/dashboard/", "/api/crm/dashboard/charts/", "/api/bookings-list/"):
+            r = self.get(path, viewer=self.p1, staff_id=self.rm.id, scope="team")
+            self.assertEqual(r.status_code, 403, path)
+
+    # ---------------- BE-3 by_report / by_member ----------------
+    def test_by_report(self):
+        for basis in ("created", "scheduled", None):
+            extra = {"date_basis": basis} if basis else {}
+            c = self.charts(staff_id=self.rm.id, scope="team", **self.day, **extra)
+            br = c["by_report"]
+            self.assertEqual(br["root"], {"id": self.rm.id, "name": "Nishant", "role": "Root Manager"})
+            self.assertTrue(br["member_view"])
+            rows = {r["id"]: r for r in br["rows"]}
+            self.assertEqual(sum(r["total"] for r in br["rows"]), 6)
+            self.assertEqual({k: r["total"] for k, r in rows.items()},
+                             {self.rm.id: 2, self.kam.id: 2, self.p1.id: 1, self.p2.id: 1})
+            me = rows[self.rm.id]
+            self.assertTrue(me["is_self"])
+            self.assertEqual(me["name"], "Nishant — no phlebo assigned")
+            self.assertNotIn("team_size", me)
+            self.assertEqual(me["amount"], 800.0)
+            self.assertEqual(me["statuses"], {"payment_collected": {"count": 1, "amount": 100.0},
+                                              "cancelled": {"count": 1, "amount": 700.0}})
+            self.assertEqual(rows[self.kam.id]["team_size"], 1)
+            self.assertEqual(rows[self.p1.id]["team_size"], 0)
+            self.assertFalse(rows[self.p2.id]["is_active"])
+            self.assertFalse(rows[self.kam.id]["is_self"])
+            # sorted by total desc, then name
+            self.assertEqual([r["id"] for r in br["rows"]],
+                             [self.kam.id, self.rm.id, self.p1.id, self.p2.id])
+            members = {r["id"]: r["total"] for r in c["by_member"]}
+            self.assertEqual(members, {self.rm.id: 2, self.kam.id: 1, self.p3.id: 1,
+                                       self.p1.id: 1, self.p2.id: 1})
+            # self row = dashboard Self; sum = dashboard Team for that basis
+            key = {"created": "created", "scheduled": "scheduled"}.get(basis)
+            for scope, expected in (("self", me["total"]), ("team", 6)):
+                d = self.dash(staff_id=self.rm.id, scope=scope, **self.day)
+                n = d["by_date"][key]["total_bookings"] if key else d["total_bookings"]
+                self.assertEqual(n, expected)
+
+    def test_by_member_only_with_member_view(self):
+        # kam's only direct report (p3) has nobody under them -> no member view
+        c = self.charts(staff_id=self.kam.id, scope="team")
+        self.assertFalse(c["by_report"]["member_view"])
+        self.assertIsNone(c["by_member"])
+        self.assertEqual({r["id"]: r["total"] for r in c["by_report"]["rows"]},
+                         {self.kam.id: 1, self.p3.id: 1})
+        # scope=self never gets a breakdown
+        self.assertIsNone(self.charts(staff_id=self.rm.id, scope="self")["by_report"])
+
+
+# ==========================================================================
+# Status history: from -> to on BookingActionTracker (status journal)
+# ==========================================================================
+class StatusHistoryTests(BookingAPITestBase):
+    """One test per path that changes status / payment_status (P1-P10 in
+    PLAN_status_history.md): each writes exactly one tracker row with the
+    right from/to (plus the P8 row after an online payment success).
+
+    on_commit callbacks run for real (captureOnCommitCallbacks) and the
+    signal's background work runs synchronously, so a missed claim would
+    show up as an extra "System" row."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        r_rm = Role.objects.create(name="Root Manager")
+        r_ph = Role.objects.create(name="Phlebo")
+        r_ru = Role.objects.create(name="Report Uploader")
+        cls.rm = User.objects.create(mobile=next_mobile(), first_name="Rm", role=r_rm)
+        cls.phlebo = User.objects.create(mobile=next_mobile(), first_name="Ph", role=r_ph)
+        cls.uploader = User.objects.create(mobile=next_mobile(), first_name="Ru", role=r_ru)
+
+    def setUp(self):
+        super().setUp()
+        patches = [
+            # nothing leaves the laptop: no push / SMS / WhatsApp / email / S3 / Razorpay
+            mock.patch("bookings.services.booking_actions.send_expo_push_notification"),
+            mock.patch("bookings.services.booking_actions.generate_invoice_pdf"),
+            mock.patch("bookings.signals.send_booking_notifications"),
+            mock.patch("bookings.apis.bookings.upload_to_s3", return_value=None),
+            mock.patch("payments.utils.client"),
+            # run the signal's post-commit work inline instead of in a thread
+            mock.patch("bookings.signals._dispatch_after_commit", side_effect=lambda fn: fn()),
+        ]
+        for p in patches:
+            m = p.start()
+            self.addCleanup(p.stop)
+        import payments.utils
+        payments.utils.client.payment_link.create.return_value = {"short_url": "https://rzp.io/x", "id": "plink_t"}
+
+    # --- helpers ---------------------------------------------------------
+    def booking(self, status="open", payment_status="pending", **kw):
+        b = self.make_booking(self.today + timedelta(days=2), status=status, **kw)
+        Booking.objects.filter(pk=b.pk).update(payment_status=payment_status)
+        return Booking.objects.get(pk=b.pk)  # fresh instance, no journal state
+
+    def run_committed(self, fn):
+        """Run fn, then its on_commit callbacks; return the new tracker rows (oldest first)."""
+        before = set(BookingActionTracker.objects.values_list("id", flat=True))
+        with self.captureOnCommitCallbacks(execute=True):
+            result = fn()
+        if hasattr(result, "status_code"):
+            self.assertLess(result.status_code, 300, getattr(result, "content", b""))
+        return list(BookingActionTracker.objects.exclude(id__in=before).order_by("created_at"))
+
+    def one_row(self, fn):
+        rows = self.run_committed(fn)
+        self.assertEqual(len(rows), 1, [(r.action, r.notes) for r in rows])
+        return rows[0]
+
+    def assertChange(self, row, status=("", ""), payment=("", "")):
+        self.assertEqual((row.from_status, row.to_status), status)
+        self.assertEqual((row.from_payment_status, row.to_payment_status), payment)
+
+    def patch(self, b, data, user=None):
+        return self.patch_booking(b, {"remarks": "r", **data}, user=user)
+
+    # --- P1 PATCH /api/bookings/<id>/ ------------------------------------
+    def test_p1_update_status(self):
+        b = self.booking("phlebo")
+        row = self.one_row(lambda: self.patch(b, {"action_type": "update_status", "status": "sample_collected"}))
+        self.assertEqual((row.action, row.user_id, row.notes), ("status_change", self.admin.id, "r"))
+        self.assertChange(row, status=("phlebo", "sample_collected"))
+
+    def test_p1_update_status_verified_snapshot_row_stays_blank(self):
+        b = self.booking("open", initial_amount=Decimal("1000"))
+        rows = self.run_committed(lambda: self.patch(b, {"action_type": "update_status", "status": "verified"}))
+        self.assertEqual([r.action for r in rows], ["add_remark", "status_change"])
+        self.assertChange(rows[0])
+        self.assertChange(rows[1], status=("open", "verified"))
+
+    def test_p1_assign_phlebo(self):
+        b = self.booking("root_manager")
+        row = self.one_row(lambda: self.patch(b, {"action_type": "update_agent", "assigned_users": [self.phlebo.id]}))
+        self.assertChange(row, status=("root_manager", "phlebo"))
+
+    def test_p1_assign_two_status_setting_agents_merges(self):
+        b = self.booking("verified")
+        row = self.one_row(lambda: self.patch(
+            b, {"action_type": "update_agent", "assigned_users": [self.rm.id, self.phlebo.id]}))
+        b.refresh_from_db()
+        self.assertIn(b.status, ("root_manager", "phlebo"))
+        self.assertChange(row, status=("verified", b.status))
+
+    def test_p1_cash_payment(self):
+        b = self.booking("sample_collected")
+        row = self.one_row(lambda: self.patch(b, {"action_type": "update_payment", "payment_method": "cash"}))
+        self.assertEqual(row.action, "status_change")
+        self.assertChange(row, status=("sample_collected", "payment_collected"), payment=("pending", "success"))
+
+    def test_p1_online_payment_link(self):
+        b = self.booking("sample_collected")
+        row = self.one_row(lambda: self.patch(b, {"action_type": "update_payment", "payment_method": "online"}))
+        self.assertEqual(row.action, "payment_update")
+        self.assertChange(row, payment=("pending", "initiated"))
+
+    def test_p1_update_schedule(self):
+        b = self.booking("verified")
+        row = self.one_row(lambda: self.patch(b, {
+            "action_type": "update_schedule", "scheduled_date": (self.today + timedelta(days=4)).isoformat(),
+            "scheduled_time_slot": "6:00 AM - 7:00 AM"}))
+        self.assertChange(row, status=("verified", "open"))
+
+    def test_p1_update_items_non_phlebo(self):
+        b = self.booking("verified")
+        calc = {"items": [], "base_total": Decimal("1000"), "offer_total": Decimal("900"),
+                "coupon_discount": Decimal("0"), "admin_discount": Decimal("0"),
+                "total_discount": Decimal("100"), "final_amount": Decimal("900")}
+        with mock.patch("bookings.apis.bookings.get_booking_calculations", return_value=(True, calc)):
+            row = self.one_row(lambda: self.patch(b, {
+                "action_type": "update_items", "items": [{"product_type": "lab_test", "product_id": 1}]}))
+        self.assertChange(row, status=("verified", "open"))
+
+    # --- P2 bulk action --------------------------------------------------
+    def test_p2_bulk_update_status_one_row_per_booking(self):
+        b1, b2 = self.booking("phlebo"), self.booking("phlebo")
+        rows = self.run_committed(lambda: self.as_user(self.admin).post("/api/bookings/bulk-action/", {
+            "booking_ids": [str(b1.id), str(b2.id)], "action": "update_status",
+            "status": "sample_collected", "remarks": "bulk", "preview": False}, format="json"))
+        self.assertEqual(sorted(r.booking_id for r in rows), sorted([b1.id, b2.id]))
+        for r in rows:
+            self.assertChange(r, status=("phlebo", "sample_collected"))
+
+    # --- P3 edit page bulk-update ----------------------------------------
+    def test_p3_bulk_update_reschedule(self):
+        b = self.booking("verified")
+        row = self.one_row(lambda: self.as_user(self.admin).patch(f"/api/bookings-bulk-update/{b.id}/", {
+            "actions": ["update_schedule"], "remarks": "x",
+            "scheduled_date": (self.today + timedelta(days=5)).isoformat(),
+            "scheduled_time_slot": "6:00 AM - 7:00 AM"}, format="json"))
+        self.assertEqual(row.action, "bulk_update")
+        self.assertChange(row, status=("verified", "rescheduled"))
+
+    # --- P4 client app ---------------------------------------------------
+    def test_p4_client_reschedule_and_cancel(self):
+        b = self.booking("verified")
+        url = f"/api/client/bookings/{b.id}/"
+        row = self.one_row(lambda: self.as_user(self.customer).patch(url, {
+            "action": "reschedule", "scheduled_date": (self.today + timedelta(days=6)).isoformat(),
+            "scheduled_time_slot": "6:00 AM - 7:00 AM"}, format="json"))
+        self.assertEqual(row.action, "reschedule")
+        self.assertChange(row, status=("verified", "open"))
+        row = self.one_row(lambda: self.as_user(self.customer).patch(url, {"action": "cancel"}, format="json"))
+        self.assertEqual(row.action, "cancel")
+        self.assertChange(row, status=("open", "cancelled"))
+
+    # --- P5 no status change ---------------------------------------------
+    def test_p5_follow_up_and_remark_blank(self):
+        b = self.booking("verified")
+        row = self.one_row(lambda: self.patch(b, {
+            "action_type": "update_follow_up", "follow_up_date": self.today.isoformat()}))
+        self.assertChange(row)
+        row = self.one_row(lambda: self.patch(b, {"action_type": "add_remark"}))
+        self.assertChange(row)
+
+    # --- P6 create -------------------------------------------------------
+    def test_p6_create_row_has_to_status(self):
+        calc = {"items": [], "base_total": Decimal("1000"), "offer_total": Decimal("900"),
+                "coupon_discount": Decimal("0"), "admin_discount": Decimal("0"),
+                "total_discount": Decimal("100"), "final_amount": Decimal("900")}
+        with mock.patch("bookings.apis.bookings.get_booking_calculations", return_value=(True, calc)):
+            row = self.one_row(lambda: self.as_user(self.admin).post("/api/bookings/", {
+                "user": self.customer.id, "scheduled_date": (self.today + timedelta(days=3)).isoformat(),
+                "scheduled_time_slot": "6:00 AM - 7:00 AM",
+                "items": [{"product_type": "lab_test", "product_id": 1}]}, format="json"))
+        self.assertEqual(row.action, "create")
+        self.assertChange(row, status=("", "open"), payment=("", "pending"))
+
+    def test_creation_without_log_writes_no_row(self):
+        rows = self.run_committed(lambda: Booking.objects.create(user=self.customer, status="open"))
+        self.assertEqual(rows, [])
+
+    # --- P7 / P8 payment record ------------------------------------------
+    def test_p7_p8_online_payment_success(self):
+        from payments.models import BookingPayment
+        b = self.booking("sample_collected", payment_status="initiated")
+        pay = BookingPayment.objects.create(booking=b, amount=b.final_amount, status="initiated", method="online")
+
+        def webhook():
+            pay.status = "success"
+            pay.save()
+
+        rows = self.run_committed(webhook)
+        self.assertEqual(len(rows), 2, [(r.action, r.notes) for r in rows])
+        auto, p8 = rows
+        self.assertEqual((auto.action, auto.user_id, auto.notes), ("payment_update", None, "Updated automatically"))
+        self.assertChange(auto, payment=("initiated", "success"))
+        self.assertEqual((p8.action, p8.user_id, p8.notes),
+                         ("status_change", None, "Moved to Payment collected after payment"))
+        self.assertChange(p8, status=("sample_collected", "payment_collected"))
+        b.refresh_from_db()
+        self.assertEqual((b.status, b.payment_status), ("payment_collected", "success"))
+
+    def test_p7_failed_payment(self):
+        from payments.models import BookingPayment
+        b = self.booking("phlebo", payment_status="initiated")
+        pay = BookingPayment.objects.create(booking=b, amount=b.final_amount, status="initiated", method="online")
+
+        def webhook():
+            pay.status = "failed"
+            pay.save()
+
+        row = self.one_row(webhook)
+        self.assertEqual((row.action, row.user_id), ("payment_update", None))
+        self.assertChange(row, payment=("initiated", "failed"))
+
+    # --- P10 plain save (admin) ------------------------------------------
+    def test_p10_plain_save_writes_one_system_row(self):
+        b = self.booking("verified")
+
+        def admin_save():
+            b.status = "phlebo"
+            b.save()
+
+        row = self.one_row(admin_save)
+        self.assertEqual((row.action, row.user_id, row.notes), ("status_change", None, "Updated automatically"))
+        self.assertChange(row, status=("verified", "phlebo"))
+
+    def test_unchanged_status_saved_again_no_row(self):
+        b = self.booking("verified")
+
+        def resave():
+            b.remarks = "note"
+            b.save()
+
+        self.assertEqual(self.run_committed(resave), [])
+
+    def test_status_not_in_update_fields_is_ignored(self):
+        b = self.booking("verified")
+
+        def partial():
+            b.status = "phlebo"          # set in memory but not written (P9 pattern)
+            b.payment_method = "upi"
+            b.save(update_fields=["payment_method"])
+
+        self.assertEqual(self.run_committed(partial), [])
+
+    # --- API -------------------------------------------------------------
+    def test_api_exposes_fields(self):
+        b = self.booking("phlebo")
+        self.run_committed(lambda: self.patch(b, {"action_type": "update_status", "status": "sample_collected"}))
+        keys = ("from_status", "to_status", "from_payment_status", "to_payment_status")
+        r = self.as_user(self.admin).get("/api/booking-actions/", {"booking": str(b.id)})
+        self.assertEqual(r.status_code, 200, r.content)
+        data = r.json()
+        entry = (data.get("results") if isinstance(data, dict) else data)[0]
+        self.assertEqual([entry[k] for k in keys], ["phlebo", "sample_collected", "", ""])
+        r = self.as_user(self.admin).get(f"/api/bookings/{b.id}/")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual([r.json()["actions"][0][k] for k in keys], ["phlebo", "sample_collected", "", ""])

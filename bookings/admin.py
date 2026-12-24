@@ -10,7 +10,11 @@ class BookingItemInline(admin.TabularInline):
 class BookingActionInline(admin.TabularInline):
     model = BookingActionTracker
     extra = 0
-    readonly_fields = ("user", "action", "notes", "created_at")
+    readonly_fields = (
+        "user", "action", "notes",
+        "from_status", "to_status", "from_payment_status", "to_payment_status",
+        "created_at",
+    )
 
 @admin.register(Booking)
 class BookingAdmin(admin.ModelAdmin):
@@ -26,7 +30,11 @@ class BookingItemAdmin(admin.ModelAdmin):
 
 @admin.register(BookingActionTracker)
 class BookingActionAdmin(admin.ModelAdmin):
-    list_display = ("id", "booking", "user", "action", "created_at")
+    list_display = (
+        "id", "booking", "user", "action",
+        "from_status", "to_status", "from_payment_status", "to_payment_status",
+        "created_at",
+    )
     search_fields = ("booking__id", "user__email", "action")
     list_filter = ("action",)
 

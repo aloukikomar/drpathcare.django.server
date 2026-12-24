@@ -1,3 +1,4 @@
+from users.permissions import IsStaffUser, is_admin_user
 from datetime import timedelta
 from bookings.utils.dates import BOOKING_DATE_FIELDS, booking_date_in, today_ist
 from rest_framework.exceptions import ValidationError
@@ -14,7 +15,7 @@ from django.utils.timezone import make_aware
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from bookings.utils.export import generate_booking_excel_and_email
-from bookings.utils.staff_scope import resolve_staff_scope
+from bookings.utils.staff_scope import resolve_staff_scope, staff_bookings_q
 
 # Bookings not yet collected (follow-up calls only make sense for these).
 # Values as stored: role-derived statuses come from agent assignment.
@@ -42,13 +43,14 @@ def _assigned_to(user_ids):
     return Booking.objects.filter(assigned_users__in=user_ids).values("id")
 
 
-def _related_count(related_name):
+def _related_count(related_name, **extra_filter):
     """Per-row COUNT of a reverse FK as a correlated subquery — evaluated only for
-    the rows on the page, instead of JOIN + GROUP BY over every booking."""
+    the rows on the page, instead of JOIN + GROUP BY over every booking.
+    `extra_filter` narrows the counted rows (e.g. is_active=True)."""
     field = Booking._meta.get_field(related_name)
     model, fk = field.related_model, field.field.name
     sub = (
-        model.objects.filter(**{fk: OuterRef("pk")})
+        model.objects.filter(**{fk: OuterRef("pk")}, **extra_filter)
         .order_by()
         .values(fk)
         .annotate(c=Count("pk"))
@@ -63,7 +65,7 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
     No nested data, minimal DB columns, optimized queries.
     """
     serializer_class = BookingFastListSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [IsStaffUser]
     pagination_class = StandardResultsSetPagination
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
 
@@ -86,7 +88,13 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
         Caller checks that the requester has a CRM role.
         """
         user = self.request.user
-        qs = Booking.objects.all()
+        # Admin soft delete: active bookings only, unless an Admin asks for
+        # active=inactive (then ONLY inactive ones). Non-Admins: param ignored.
+        # One choke point for list, date-counts, locations, export, follow-up.
+        if (params.get("active") or "").strip().lower() == "inactive" and is_admin_user(user):
+            qs = Booking.objects.filter(is_active=False)
+        else:
+            qs = Booking.objects.filter(is_active=True)
 
         # ----------------------------------
         # Query params
@@ -140,9 +148,10 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
         # staff_id/scope the list behaves exactly as before.
         # ----------------------------------
         if params.get("staff_id") or params.get("scope"):
+            # Team: assigned to anyone in the team; Self: assigned to the
+            # person and to nobody below them.
             staff_scope = resolve_staff_scope(user, params, default_to_viewer_team=False)
-            if staff_scope.user_ids is not None:
-                qs = qs.filter(id__in=_assigned_to(staff_scope.user_ids))
+            qs = qs.filter(staff_bookings_q(staff_scope))
 
         # ----------------------------------
         # Incentive filter
@@ -200,7 +209,7 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
             qs
             # No .distinct(): every filter above is an id subquery / EXISTS, so
             # rows can't repeat, and ORDER BY created_at LIMIT n can use the index.
-            .select_related("user", "address", "address__location")
+            .select_related("user", "address", "address__location", "deactivated_by")
             .prefetch_related(
                 "assigned_users__role",
                 Prefetch(
@@ -211,7 +220,7 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
             )
             .annotate(
                 payment_count=_related_count("payments"),
-                document_count=_related_count("documents"),
+                document_count=_related_count("documents", is_active=True),
                 total_tests=_related_count("items"),
             )
             .order_by("-created_at")

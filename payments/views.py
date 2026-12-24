@@ -5,11 +5,13 @@ import logging
 from rest_framework import viewsets, filters, status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.exceptions import ValidationError
 from django.db import transaction
 
 from .models import BookingPayment,AgentIncentive
 from .serializers import BookingPaymentSerializer,AgentIncentiveSerializer,AgentIncentiveBatchCreateSerializer
 from drpathcare.pagination import StandardResultsSetPagination
+from users.permissions import IsStaffUser, is_staff_user
 from bookings.models import Booking
 from rest_framework.decorators import action
 from django.shortcuts import get_object_or_404
@@ -45,8 +47,9 @@ class ClientBookingPaymentViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
+        # Payments of Admin-deactivated bookings are hidden from the customer.
         return BookingPayment.objects.filter(
-            booking__user=user
+            booking__user=user, booking__is_active=True
         ).select_related("booking")
 
     def retrieve(self, request, *args, **kwargs):
@@ -69,18 +72,35 @@ class BookingPaymentViewSet(viewsets.ModelViewSet):
     search_fields = ["gateway_payment_id", "gateway_order_id", "booking__id", "user__email"]
     ordering_fields = ["created_at", "amount", "status"]
 
+    def get_permissions(self):
+        # The website's account page reads GET /api/payments/ with a customer
+        # token (get_queryset limits it to their own bookings). Every write and
+        # the Razorpay refresh actions are staff only.
+        if self.action in ("list", "retrieve"):
+            return [IsAuthenticated()]
+        return [IsStaffUser()]
+
     def get_queryset(self):
         qs = super().get_queryset()
+        if not is_staff_user(self.request.user):
+            qs = qs.filter(booking__user=self.request.user)
         booking_id = self.request.query_params.get("booking")
         status_param = self.request.query_params.get("status")
         if booking_id:
             qs = qs.filter(booking_id=booking_id)
         if status_param:
             qs = qs.filter(status=status_param)
+        if self.action == "list":
+            # Admin-deactivated bookings' payments leave the list (retrieve
+            # and the Razorpay refresh/webhook paths still see them).
+            qs = qs.filter(booking__is_active=True)
         return qs
 
     @transaction.atomic
     def perform_create(self, serializer):
+        booking = serializer.validated_data.get("booking")
+        if booking is not None and not booking.is_active:
+            raise ValidationError({"detail": "Booking is deactivated; restore it first."})
         booking_payment = serializer.save()
 
         # 🔄 Auto-update booking payment summary
@@ -90,10 +110,12 @@ class BookingPaymentViewSet(viewsets.ModelViewSet):
             booking.payment_method = booking_payment.method
             booking.save(update_fields=["payment_status", "payment_method"])
 
-        return payment
+        return booking_payment
 
     @transaction.atomic
     def perform_update(self, serializer):
+        if not serializer.instance.booking.is_active:
+            raise ValidationError({"detail": "Booking is deactivated; restore it first."})
         booking_payment = serializer.save()
         # 🔄 Sync booking if payment status changes
         booking = booking_payment.booking
@@ -117,7 +139,7 @@ class BookingPaymentViewSet(viewsets.ModelViewSet):
 
         try:
             updated_payment = refresh_booking_payment_status(payment)
-            return Response(BookingPaymentSerializer(updated_payment).data)
+            return Response(BookingPaymentSerializer(updated_payment, context={"request": request}).data)
         except ValueError as e:
             return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -130,7 +152,7 @@ class BookingPaymentViewSet(viewsets.ModelViewSet):
         """
         try:
             updated_payment = refresh_latest_payment_for_booking(booking_id)
-            return Response(BookingPaymentSerializer(updated_payment).data)
+            return Response(BookingPaymentSerializer(updated_payment, context={"request": request}).data)
         except ValueError as e:
             return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -258,7 +280,7 @@ class AgentIncentiveViewSet(viewsets.ModelViewSet):
     #     .order_by("-created_at")
     # )
     serializer_class = AgentIncentiveSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsStaffUser]
 
     # ----------------------------------
     # Search / filter / ordering
@@ -290,6 +312,7 @@ class AgentIncentiveViewSet(viewsets.ModelViewSet):
 
         qs = (
             AgentIncentive.objects
+            .exclude(booking__is_active=False)  # Admin-deactivated bookings
             .select_related("agent", "booking")
             .order_by("-created_at")
         )

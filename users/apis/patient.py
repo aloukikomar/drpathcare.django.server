@@ -2,13 +2,16 @@ from rest_framework import viewsets, permissions, filters
 from users.models import Patient
 from users.serializers import PatientSerializer
 from drpathcare.pagination import StandardResultsSetPagination
+from users.permissions import IsStaffOnCRMRoute
 
 
 class PatientViewSet(viewsets.ModelViewSet):
     # serializer reads user.* on every row
     queryset = Patient.objects.select_related("user")
     serializer_class = PatientSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    # /api/crm/patients/ = staff only; /api/client/patients/ = any login
+    # (scoped to the caller's own patients in get_queryset).
+    permission_classes = [IsStaffOnCRMRoute]
     pagination_class = StandardResultsSetPagination
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = ["first_name", "last_name", "user__mobile"]
@@ -37,3 +40,16 @@ class PatientViewSet(viewsets.ModelViewSet):
         # staff should NOT get full access here
         # ------------------------------
         return qs.filter(user=user)
+
+    # /api/client/...: the record always belongs to the caller, whatever
+    # user / user_id the request carries (the website sends its own id).
+    def _client_owner(self):
+        if self.request.path.startswith("/api/crm/"):
+            return {}
+        return {"user": self.request.user}
+
+    def perform_create(self, serializer):
+        serializer.save(**self._client_owner())
+
+    def perform_update(self, serializer):
+        serializer.save(**self._client_owner())

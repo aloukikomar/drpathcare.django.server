@@ -77,7 +77,27 @@ def build_booking_team(obj, request):
     return team
 
 
-class BookingFastListSerializer(serializers.ModelSerializer):
+SOFT_DELETE_FIELDS = ["is_active", "deactivated_at", "deactivated_by", "deactivated_by_name", "deactivation_reason"]
+
+
+def _display_name(user):
+    if not user:
+        return None
+    name = f"{user.first_name or ''} {user.last_name or ''}".strip()
+    return name or user.email or user.mobile or f"User {user.pk}"
+
+
+class SoftDeleteFieldsMixin(serializers.Serializer):
+    """Admin soft delete info (read only): is_active, deactivated_at/_by/_by_name, deactivation_reason."""
+    deactivated_by_name = serializers.SerializerMethodField()
+
+    def get_deactivated_by_name(self, obj):
+        if not getattr(obj, "deactivated_by_id", None):
+            return None
+        return _display_name(obj.deactivated_by)
+
+
+class BookingFastListSerializer(SoftDeleteFieldsMixin, serializers.ModelSerializer):
     user_str = serializers.SerializerMethodField()
     payment_count = serializers.IntegerField(read_only=True)
     document_count = serializers.IntegerField(read_only=True)
@@ -114,6 +134,7 @@ class BookingFastListSerializer(serializers.ModelSerializer):
             "view_stack",
             "team",
             "total_tests",   
+            *SOFT_DELETE_FIELDS,
         ]
 
     def get_view_stack(self,obj):
@@ -131,7 +152,9 @@ class BookingFastListSerializer(serializers.ModelSerializer):
         if not actions:
             return ""
         action = actions[0]
-        return action.user.full_name + " - " + (action.user.role.name if action.user.role else "User")
+        if action.user is None:  # e.g. a row written by the system
+            return "System"
+        return (action.user.full_name or "") + " - " + (action.user.role.name if action.user.role else "User")
 
     def get_address_str(self,obj):
         try:
@@ -223,7 +246,12 @@ class BookingActionTrackerSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = BookingActionTracker
-        fields = ["id", "booking", "user", "user_email", "action", "notes", "created_at"]
+        fields = [
+            "id", "booking", "user", "user_email", "action", "notes",
+            "from_status", "to_status", "from_payment_status", "to_payment_status",
+            "created_at",
+        ]
+        read_only_fields = ["from_status", "to_status", "from_payment_status", "to_payment_status"]
 
 
 class ClientPaymentSerializer(serializers.ModelSerializer):
@@ -284,7 +312,7 @@ class ClientBookingSerializer(serializers.ModelSerializer):
 # -------------------------
 # Booking Serializer
 # -------------------------
-class BookingSerializer(serializers.ModelSerializer):
+class BookingSerializer(SoftDeleteFieldsMixin, serializers.ModelSerializer):
     user_detail = UserSerializer(source="user", read_only=True)
     coupon_detail = CouponSerializer(source="coupon",read_only=True)
     user_email = serializers.CharField(source="user.email", read_only=True)
@@ -311,10 +339,13 @@ class BookingSerializer(serializers.ModelSerializer):
             "items", "create_items", "actions","payment_count",
             "document_count","view_stack","team",
             "created_at", "updated_at", "user_detail",
+            *SOFT_DELETE_FIELDS,
         ]
         read_only_fields = [
             "id","ref_id", "base_total", "offer_total", "final_amount", "total_savings",
             "created_at", "updated_at",
+            # Changed only via POST /bookings/<id>/deactivate/ and /restore/ (Admin).
+            *SOFT_DELETE_FIELDS,
             # Set automatically from scheduled_date; changed only via the
             # update_follow_up action on PATCH /api/bookings/<id>/.
             "follow_up_date",
@@ -456,7 +487,7 @@ class PatientBookingDocumentSerializer(serializers.ModelSerializer):
         return "DrPathCare"
 
 
-class BookingDocumentSerializer(serializers.ModelSerializer):
+class BookingDocumentSerializer(SoftDeleteFieldsMixin, serializers.ModelSerializer):
     file_url = PresignedFileURLField()
     uploaded_by_name = serializers.SerializerMethodField()
     booking_code = serializers.SerializerMethodField()
@@ -474,6 +505,7 @@ class BookingDocumentSerializer(serializers.ModelSerializer):
             "uploaded_by",
             "uploaded_by_name",
             "created_at",
+            *SOFT_DELETE_FIELDS,
         ]
          # ✅ file_url is now READ-ONLY
         read_only_fields = [
@@ -483,13 +515,15 @@ class BookingDocumentSerializer(serializers.ModelSerializer):
             "created_at",
             "booking_code",
             "file_url",
+            # Changed only via DELETE (soft) and POST .../restore/ (Admin).
+            *SOFT_DELETE_FIELDS,
         ]
 
     def get_uploaded_by_name(self, obj):
         user = getattr(obj, "uploaded_by", None)
         if not user:
             return None
-        return f"{user.first_name or ''} {user.last_name or ''}".strip() or user.email or user.username
+        return _display_name(user)
 
     def get_booking_code(self, obj):
         return getattr(obj.booking, "ref_id", None) or str(obj.booking_id)
@@ -516,8 +550,13 @@ class BookingActionTrackerListSerializer(serializers.ModelSerializer):
             "user_role",
             "action",
             "notes",
+            "from_status",
+            "to_status",
+            "from_payment_status",
+            "to_payment_status",
             "created_at",
         ]
+        read_only_fields = ["from_status", "to_status", "from_payment_status", "to_payment_status"]
 
     def get_user_str(self, obj):
         if not obj.user:

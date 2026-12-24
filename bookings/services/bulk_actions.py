@@ -94,6 +94,9 @@ class BulkActionRequestSerializer(_BookingIdsSerializer):
 # ------------------------------------------------------------------
 # Loading / visibility
 # ------------------------------------------------------------------
+DEACTIVATED_REASON = "Booking is deactivated"
+
+
 def restrict_to_visible(qs, user):
     """
     Same visibility as GET /api/bookings-list/ (BookingFastListViewSet):
@@ -132,6 +135,8 @@ def build_bulk_options(user, booking_ids) -> dict:
     action_counts = {a: 0 for a in BULK_ACTION_VALUES}
     status_counts: Dict[str, int] = {}
     for b in bookings.values():
+        if not b.is_active:  # deactivated bookings are never eligible
+            continue
         acts = allowed_actions(user, b.status)
         for a in BULK_ACTION_VALUES:
             if a in acts:
@@ -188,6 +193,8 @@ def evaluate(user, booking, action, *, status=None, agent=None, remarks="") -> E
     the change. Uses only the booking row and its prefetched assigned_users.
     """
     cur_label = status_label(booking.status)
+    if not booking.is_active:
+        return Evaluation(False, DEACTIVATED_REASON, cur_label, "—")
     not_allowed = f"Not allowed at status {cur_label} for your role"
     acts = allowed_actions(user, booking.status)
 

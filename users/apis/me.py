@@ -14,13 +14,14 @@ class ClientMeAPIView(APIView):
     def get(self, request):
         user = request.user
 
-        total_bookings = Booking.objects.filter(user=user).count()
+        # Admin-deactivated bookings and removed documents don't count.
+        total_bookings = Booking.objects.active().filter(user=user).count()
         total_reports = BookingDocument.objects.filter(
-            booking__user=user, doc_type="lab_report"
+            booking__user=user, booking__is_active=True, is_active=True, doc_type="lab_report"
         ).count()
         total_payment = (
             BookingPayment.objects.filter(
-                booking__user=user, status="success"
+                booking__user=user, booking__is_active=True, status="success"
             ).aggregate(total=Sum("amount"))["total"]
             or 0
         )

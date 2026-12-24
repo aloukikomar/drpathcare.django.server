@@ -6,6 +6,12 @@ from bookings.models.coupons import Coupon
 from users.models import Address  # adjust if different
 
 
+class BookingQuerySet(models.QuerySet):
+    def active(self):
+        """Bookings not soft-deleted (deactivated) by an Admin."""
+        return self.filter(is_active=True)
+
+
 class Booking(models.Model):
     STATUS_CHOICES = [
         ("open", "Open"),
@@ -123,6 +129,23 @@ class Booking(models.Model):
 
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    # Admin soft delete ("deactivate"): a wrong / duplicate / test entry.
+    # Not the same as "cancelled". The default manager stays UNFILTERED so
+    # signals, payment sync, the Razorpay webhook and the admin still see
+    # inactive bookings; entry points filter with Booking.objects.active().
+    is_active = models.BooleanField(default=True, db_index=True)
+    deactivated_at = models.DateTimeField(null=True, blank=True)
+    deactivated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+    deactivation_reason = models.TextField(blank=True, default="")
+
+    objects = BookingQuerySet.as_manager()
 
     def __str__(self):
         return f"Booking {self.id} ({self.user})"

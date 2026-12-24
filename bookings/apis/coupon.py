@@ -9,6 +9,7 @@ from bookings.models import Coupon, CouponRedemption
 from bookings.serializers import CouponSerializer, CouponRedemptionSerializer
 
 from drpathcare.pagination import StandardResultsSetPagination
+from users.permissions import IsAdminRole, IsStaffUser
 
 
 
@@ -34,6 +35,16 @@ class CouponViewSet(viewsets.ModelViewSet):
     queryset = Coupon.objects.all().order_by("-created_at")
     serializer_class = CouponSerializer
     permission_classes = [IsAuthenticated]
+
+    def get_permissions(self):
+        # validate: any login (checks one code the caller already has).
+        # Listing / reading every coupon code: staff. Creating / editing /
+        # deleting coupons: Admin (no CRM or app screen does this today).
+        if self.action == "validate_coupon":
+            return [IsAuthenticated()]
+        if self.action in ("list", "retrieve"):
+            return [IsStaffUser()]
+        return [IsAdminRole()]
 
     @action(detail=False, methods=["post"], url_path="validate")
     def validate_coupon(self, request):

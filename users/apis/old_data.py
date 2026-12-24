@@ -8,6 +8,7 @@ from rest_framework.response import Response
 from django.db import transaction
 import pandas as pd
 from drpathcare.pagination import StandardResultsSetPagination
+from users.permissions import IsStaffUser
 
 from users.models import OldData
 from users.serializers import OldDataSerializer
@@ -22,6 +23,7 @@ logger = logging.getLogger(__name__)
 class OldDataViewSet(viewsets.ModelViewSet):
     queryset = OldData.objects.all().order_by("-updated_at")
     serializer_class = OldDataSerializer
+    permission_classes = [IsStaffUser]  # legacy customer sheet (PII): staff only
     pagination_class = StandardResultsSetPagination
     filter_backends = [filters.SearchFilter,filters.OrderingFilter]
     search_fields = ["mobile", "data__name"]

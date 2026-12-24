@@ -7,6 +7,7 @@ from django.utils import timezone
 from django.db import connection, transaction
 from .models import Booking
 from notifications.utils.booking_notifications import send_booking_notifications
+from .services.status_journal import note_change, record_status_change
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +98,17 @@ def capture_old_booking_state(sender, instance, **kwargs):
 
 
 # ============================================================
+# 🔹 Status journal: from -> to on BookingActionTracker rows
+# Runs synchronously (not in the background thread) and is connected before
+# the unified handler, so its on_commit flush runs before that handler's
+# background work (the P8 "payment_collected" row comes after).
+# ============================================================
+@receiver(post_save, sender=Booking, dispatch_uid="booking_status_journal")
+def post_save_status_journal(sender, instance: Booking, created, **kwargs):
+    note_change(instance, created, kwargs.get("update_fields"))
+
+
+# ============================================================
 # 🔹 Unified post-save handler (status sync + notifications)
 # ============================================================
 @receiver(post_save, sender=Booking,dispatch_uid="booking_unified_handler")
@@ -143,6 +155,13 @@ def post_save_booking_handler(sender, instance: Booking, created, **kwargs):
                 old_payment_status != instance.payment_status
                 and instance.payment_status == "success"
             ):
+                if refreshed.status != "payment_collected":
+                    record_status_change(
+                        instance.pk,
+                        from_status=refreshed.status,
+                        to_status="payment_collected",
+                        notes="Moved to Payment collected after payment",
+                    )
                 Booking.objects.filter(pk=instance.pk).update(
                     status="payment_collected",
                     customer_status="payment_collected",

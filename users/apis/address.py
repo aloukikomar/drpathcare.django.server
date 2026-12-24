@@ -4,6 +4,7 @@ from rest_framework.response import Response
 from users.models import Address,Location
 from users.serializers import AddressSerializer,LocationSerializer
 from drpathcare.pagination import StandardResultsSetPagination
+from users.permissions import IsStaffOnCRMRoute, IsStaffOrReadOnly
 import csv
 from io import TextIOWrapper
 from rest_framework import filters 
@@ -12,7 +13,9 @@ class AddressViewSet(viewsets.ModelViewSet):
     # serializer reads location.* and user.* on every row
     queryset = Address.objects.select_related("user__role", "location")
     serializer_class = AddressSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    # /api/crm/addresses/ = staff only; /api/client/addresses/ = any login
+    # (scoped to the caller's own addresses in get_queryset).
+    permission_classes = [IsStaffOnCRMRoute]
     pagination_class = StandardResultsSetPagination
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = ["user__first_name","line1","user__mobile"]
@@ -40,12 +43,28 @@ class AddressViewSet(viewsets.ModelViewSet):
         # ------------------------------
         return qs.filter(user=user)
 
+    # /api/client/...: the record always belongs to the caller, whatever
+    # user / user_id the request carries (the website sends its own id).
+    def _client_owner(self):
+        if self.request.path.startswith("/api/crm/"):
+            return {}
+        return {"user": self.request.user}
+
+    def perform_create(self, serializer):
+        serializer.save(**self._client_owner())
+
+    def perform_update(self, serializer):
+        serializer.save(**self._client_owner())
+
     
 
 class LocationViewSet(viewsets.ModelViewSet):
     queryset = Location.objects.all()
     serializer_class = LocationSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    # Pincode master data. Reading /api/client/location/ (website, mobile and
+    # CRM address forms): any login. /api/crm/location/ and every write
+    # (incl. bulk-upload): staff only.
+    permission_classes = [IsStaffOnCRMRoute, IsStaffOrReadOnly]
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = ["pincode","city","state"]
     ordering_fields = ["pincode","city","state"]

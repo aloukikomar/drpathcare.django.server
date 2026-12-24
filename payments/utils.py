@@ -173,6 +173,17 @@ def sync_booking_from_latest_payment(booking: Booking) -> None:
 
     # Everything else (failed/initiated, already paid, cancelled/completed
     # bookings): sync the fields only, as before — no status change.
+    # .update() bypasses save(), so the status journal can't see it: log the
+    # payment-status change explicitly.
+    if current is not None and current.payment_status != latest_payment.status:
+        from bookings.services.status_journal import record_status_change
+
+        record_status_change(
+            booking.pk,
+            from_payment_status=current.payment_status,
+            to_payment_status=latest_payment.status,
+            notes="Payment status synced from payment record",
+        )
     Booking.objects.filter(pk=booking.pk).update(
         payment_status=latest_payment.status,
         payment_method=latest_payment.method

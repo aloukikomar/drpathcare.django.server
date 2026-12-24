@@ -1,8 +1,8 @@
+from users.permissions import IsStaffUser
 import copy
 from datetime import datetime, timedelta
 from decimal import Decimal
 
-from django.contrib.auth import get_user_model
 from django.db.models import Count, F, OuterRef, Subquery, Sum
 from django.db.models.functions import Coalesce
 from django.db.models.functions import TruncDate, TruncHour, TruncMonth, TruncWeek
@@ -17,7 +17,12 @@ from bookings.models.booking_tracker import BookingActionTracker
 from payments.models import AgentIncentive
 from notifications.models import Enquiry
 from bookings.utils.dates import IST, created_in, created_or_scheduled_in
-from bookings.utils.staff_scope import build_staff_options, resolve_staff_scope
+from bookings.utils.branch_attribution import (
+    branch_depths, deepest_assignees, load_staff_tree, self_label, top_report_map,
+)
+from bookings.utils.staff_scope import (
+    SCOPE_TEAM, build_staff_options, resolve_staff_scope, staff_bookings_q,
+)
 
 
 # --------------------------------------------------
@@ -137,7 +142,7 @@ class DashboardAPIView(APIView):
     by_date.created / by_date.scheduled give the same metrics by booking
     date only and by visit date only. Without dates all three are all-time.
     """
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsStaffUser]
 
     def get(self, request):
         staff_scope = resolve_staff_scope(request.user, request.query_params)
@@ -146,18 +151,14 @@ class DashboardAPIView(APIView):
         # --------------------------------------------------
         # BASE QUERYSETS
         # --------------------------------------------------
-        bookings_qs = Booking.objects.all()
+        # Team: assigned to anyone in the team; Self: assigned to the person
+        # and nobody below them (id subqueries => each booking at most once).
+        # Admin-deactivated (soft-deleted) bookings never count.
+        bookings_qs = Booking.objects.filter(staff_bookings_q(staff_scope)).filter(is_active=True)
         enquiries_qs = Enquiry.objects.filter(is_active=True)
-        incentives_qs = AgentIncentive.objects.all()
+        incentives_qs = AgentIncentive.objects.exclude(booking__is_active=False)
 
         if user_ids is not None:
-            # id subquery => each booking at most once, however many of the
-            # selected users it is assigned to.
-            bookings_qs = bookings_qs.filter(
-                id__in=Booking.objects.filter(
-                    assigned_users__in=user_ids
-                ).values("id")
-            )
             enquiries_qs = enquiries_qs.filter(agent_id__in=user_ids)
             incentives_qs = incentives_qs.filter(agent_id__in=user_ids)
 
@@ -205,7 +206,7 @@ class DashboardAPIView(APIView):
 
 class DashboardStaffOptionsAPIView(APIView):
     """GET /api/crm/dashboard/staff-options/"""
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsStaffUser]
 
     def get(self, request):
         return Response(build_staff_options(request.user))
@@ -294,8 +295,15 @@ class DashboardChartsAPIView(APIView):
     bookings created in the range, or only bookings whose visit date is in
     the range (trend then buckets on scheduled_date; a 1-day range gives one
     daily bucket), and scheduled_only is 0. Response echoes `date_basis`.
+
+    by_report / by_member (additive): when staff_id is given, scope resolves
+    to team and the person has staff under them. Each booking is credited to
+    the deepest assignee from the person's branch; by_report groups those by
+    the person's direct report (plus an `is_self` row for bookings not passed
+    down), by_member lists them as they are (only when `member_view`, i.e.
+    some direct report has staff under them). Otherwise both are null.
     """
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsStaffUser]
 
     def get(self, request):
         with timezone.override(IST):
@@ -309,9 +317,7 @@ class DashboardChartsAPIView(APIView):
         if basis not in ("created", "scheduled", "mixed") or request.query_params.get("date_basis") == "mixed":
             raise ValidationError({"date_basis": "Use created or scheduled."})
 
-        qs = Booking.objects.all()
-        if user_ids is not None:
-            qs = qs.filter(id__in=Booking.objects.filter(assigned_users__in=user_ids).values("id"))
+        qs = Booking.objects.filter(staff_bookings_q(staff_scope)).filter(is_active=True)
 
         today = timezone.localdate()
         try:
@@ -364,17 +370,7 @@ class DashboardChartsAPIView(APIView):
 
         # All staff in one query: names for the columns + the parent chain
         # for teams (a few hundred rows at most).
-        staff = {
-            u["id"]: {
-                "parent_id": u["parent_id"],
-                "role": u["role__name"],
-                "is_active": u["is_active"],
-                "name": f"{u['first_name'] or ''} {u['last_name'] or ''}".strip() or u["mobile"] or f"User {u['id']}",
-            }
-            for u in get_user_model().objects.filter(role__isnull=False).values(
-                "id", "parent_id", "role__name", "is_active", "first_name", "last_name", "mobile"
-            )
-        }
+        staff = load_staff_tree()
         selected = set(user_ids) if user_ids is not None else None
         rows = []
         for uid, b in agents.items():
@@ -487,6 +483,8 @@ class DashboardChartsAPIView(APIView):
             seen.update(r["statuses"])
         statuses = [x for x in STATUS_ORDER if x in seen] + sorted(seen - set(STATUS_ORDER))
 
+        by_report, by_member = self._by_report(request, staff_scope, qs, staff)
+
         return Response({
             "statuses": statuses,
             "by_agent": rows,
@@ -495,4 +493,84 @@ class DashboardChartsAPIView(APIView):
             "trend": trend,
             "filter": staff_scope.as_filter_dict(),
             "date_basis": basis,
+            # --- additive: only when a person with staff under them is picked
+            # with scope=team; else null ---
+            "by_report": by_report,
+            "by_member": by_member,
         })
+
+    @staticmethod
+    def _by_report(request, staff_scope, qs, staff):
+        """
+        (by_report, by_member) for the selected person X, or (None, None).
+        Each booking is credited to the deepest assignee from X's branch
+        (see bookings.utils.branch_attribution); by_report rolls that person
+        up to X's direct report, by_member doesn't. Two queries.
+        """
+        x = staff_scope.staff_id
+        if (
+            not (request.query_params.get("staff_id") or "").strip()
+            or staff_scope.scope != SCOPE_TEAM
+            or not staff_scope.descendant_ids
+        ):
+            return None, None
+
+        depths = branch_depths(staff, x)
+        report_of = top_report_map(staff, x)
+        report_of[x] = x
+        member_view = any(report_of[u] != u for u in report_of if u != x)
+
+        booking_rows = list(qs.order_by().values_list("id", "status", "final_amount"))
+        credited = deepest_assignees(qs, x, staff, depths)
+
+        def group(key_of):
+            # {(person, status): [count, Decimal amount]}
+            acc = {}
+            for booking_id, status, amount in booking_rows:
+                uid = credited.get(booking_id)
+                if uid is None:
+                    continue  # nobody from the branch (not in a team queryset)
+                a = acc.setdefault((key_of(uid), status), [0, Decimal("0.00")])
+                a[0] += 1
+                a[1] += amount or Decimal("0.00")
+            buckets = {}
+            for (uid, status), (n, amt) in acc.items():
+                _add(buckets.setdefault(uid, _empty_bucket()), status, n, amt)
+            return buckets
+
+        def info(uid):
+            u = staff.get(uid) or {}
+            return {
+                "id": uid,
+                "name": self_label(staff, x) if uid == x else (u.get("name") or f"User {uid}"),
+                "role": u.get("role"),
+                "is_self": uid == x,
+                "is_active": bool(u.get("is_active")),
+            }
+
+        def sort(rows):
+            rows.sort(key=lambda r: (-r["total"], r["name"].lower()))
+            return rows
+
+        team_size = {}
+        for uid, report in report_of.items():
+            if uid not in (x, report):
+                team_size[report] = team_size.get(report, 0) + 1
+
+        report_rows = []
+        for uid, b in group(lambda u: report_of[u]).items():
+            row = info(uid)
+            if uid != x:
+                row["team_size"] = team_size.get(uid, 0)
+            report_rows.append({**row, **b})
+
+        x_info = staff.get(x) or {}
+        by_report = {
+            "root": {"id": x, "name": x_info.get("name") or f"User {x}", "role": x_info.get("role")},
+            "member_view": member_view,
+            "rows": sort(report_rows),
+        }
+        by_member = None
+        if member_view:
+            by_member = sort([{**info(uid), **b} for uid, b in group(lambda u: u).items()])
+        return by_report, by_member

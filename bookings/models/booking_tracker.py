@@ -12,6 +12,10 @@ class BookingActionTracker(models.Model):
         ("add_item", "Item Added"),
         ("remove_item", "Item Removed"),
         ("cancel", "Cancelled"),
+        ("deactivate", "Deactivated"),
+        ("restore", "Restored"),
+        ("document_deactivate", "Document Removed"),
+        ("document_restore", "Document Restored"),
         ("other", "Other"),
     ]
 
@@ -22,12 +26,25 @@ class BookingActionTracker(models.Model):
     notes = models.TextField(blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
+    # The status / payment-status change this action made (filled by
+    # bookings.services.status_journal). Blank when the action changed
+    # nothing, or for rows written before this feature.
+    from_status = models.CharField(max_length=30, blank=True, default="")
+    to_status = models.CharField(max_length=30, blank=True, default="")
+    from_payment_status = models.CharField(max_length=30, blank=True, default="")
+    to_payment_status = models.CharField(max_length=30, blank=True, default="")
+
     class Meta:
         ordering = ["-created_at"]
         indexes = [
             # Recent Activity (dashboard) lists the newest actions across all bookings.
             models.Index(fields=["-created_at"], name="bat_created_at_desc_idx"),
         ]
+
+    def save(self, *args, **kwargs):
+        from bookings.services.status_journal import claim
+        claim(self)
+        super().save(*args, **kwargs)
 
     def __str__(self):
         uname = self.user.email if self.user else "system"

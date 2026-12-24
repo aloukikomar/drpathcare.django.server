@@ -1,6 +1,8 @@
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
 from .models import Patient, Address,Role,User,Location,OldData
 from .utils import mask_mobile, should_mask_mobile_for
+from .permissions import is_admin_user
 # from django.contrib.auth import get_user_model
 
 # User = get_user_model()
@@ -129,11 +131,72 @@ class UserSerializer(serializers.ModelSerializer):
             return None
         return f"{obj.parent.first_name} {obj.parent.last_name}".strip()
 
+    # Only an Admin may change these (on anyone, including themselves).
+    ADMIN_ONLY_FIELDS = ("role", "parent", "is_staff", "is_active")
+
+    def _requester(self):
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        if user is None or not getattr(user, "is_authenticated", False):
+            return None
+        return user
+
+    @staticmethod
+    def _value_key(value):
+        # FK values arrive as model instances; compare by pk.
+        return getattr(value, "pk", value)
+
+    def _current_key(self, instance, field):
+        if field in ("role", "parent"):
+            return getattr(instance, f"{field}_id")
+        return getattr(instance, field)
+
     def to_representation(self, instance):
         data = super().to_representation(instance)
         if should_mask_mobile_for(self.context.get("request"), instance):
             data["mobile"] = mask_mobile(data["mobile"])
+        # MPIN is a login secret: only the user themself (the mobile app's
+        # edit-profile pre-fills it) and Admins (CRM Settings) may read it.
+        requester = self._requester()
+        if not (
+            requester is not None
+            and (requester.pk == instance.pk or is_admin_user(requester))
+        ):
+            data.pop("mpin", None)
         return data
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        requester = self._requester()
+        if requester is None or is_admin_user(requester):
+            return attrs  # internal use / Admin: no extra limits
+
+        instance = self.instance
+        if instance is None:
+            # Non-Admin create (customer forms in the CRM / mobile app): always
+            # a plain active customer, never staff, no parent, no MPIN.
+            for field in self.ADMIN_ONLY_FIELDS + ("mpin",):
+                attrs.pop(field, None)
+            return attrs
+
+        is_self = instance.pk == requester.pk
+        if instance.role_id and not is_self:
+            raise PermissionDenied(
+                {"detail": "Only an Admin can edit another staff member's profile."}
+            )
+
+        guarded = list(self.ADMIN_ONLY_FIELDS)
+        if not is_self:
+            guarded.append("mpin")  # own MPIN stays editable (mobile edit-profile)
+        for field in guarded:
+            if field not in attrs:
+                continue
+            if self._value_key(attrs[field]) == self._current_key(instance, field):
+                # CRM Settings PATCHes the whole object: unchanged = ignore.
+                attrs.pop(field)
+                continue
+            raise PermissionDenied({field: [f"Only an Admin can change {field}."]})
+        return attrs
 
     def update(self, instance, validated_data):
         # A Phlebo must not be able to change another user's mobile number —

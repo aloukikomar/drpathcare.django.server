@@ -34,6 +34,11 @@ def send_booking_notifications(
     user = booking.user
     summary = {"sms": None, "email": None, "whatsapp": None}
 
+    # Admin-deactivated (soft-deleted) booking: never notify the customer.
+    if not booking.is_active:
+        summary["skipped"] = "booking deactivated"
+        return summary
+
     # ✅ Default to all three if not provided
     if notification_list is None:
         notification_list = ["sms", "email", "whatsapp"]

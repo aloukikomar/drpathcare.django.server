@@ -9,12 +9,16 @@ from rest_framework.permissions import AllowAny
 
 from .models import ContentManager
 from .serializers import ContentManagerSerializer
+from users.permissions import staff_read_crm_permission_write
 
 
 class ContentManagerViewSet(viewsets.ModelViewSet):
     queryset = ContentManager.objects.all().order_by("-created_at")
     serializer_class = ContentManagerSerializer
     parser_classes = (MultiPartParser, FormParser)
+    # CRM content admin (the website reads /client/content/): staff read,
+    # writes = CRM "content_management" users.
+    permission_classes = [staff_read_crm_permission_write("content_management")]
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = ["title", "description"]
     ordering_fields = ["created_at", "title", "description"]

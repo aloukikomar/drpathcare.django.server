@@ -14,6 +14,9 @@ from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.views import APIView
 from openpyxl import load_workbook
 from decimal import Decimal
+from users.permissions import staff_read_crm_permission_write
+
+CanManageLabProducts = staff_read_crm_permission_write("lab_products")
 
 
 
@@ -57,6 +60,7 @@ class BaseLabViewSet(viewsets.GenericViewSet):
 class LabTestCRMViewSet(BaseLabViewSet, viewsets.ModelViewSet):
     queryset = labtest_qs()
     serializer_class = LabTestSerializer
+    permission_classes = [CanManageLabProducts]  # staff read; writes = CRM "lab_products" users
 
     @action(detail=False, methods=["post"], url_path="bulk-upload")
     def bulk_upload(self, request):
@@ -109,15 +113,18 @@ class LabTestCRMViewSet(BaseLabViewSet, viewsets.ModelViewSet):
 class ProfileCRMViewSet(BaseLabViewSet, viewsets.ModelViewSet):
     queryset = _with_tests(Profile)
     serializer_class = ProfileSerializer
+    permission_classes = [CanManageLabProducts]
 
 
 class PackageCRMViewSet(BaseLabViewSet, viewsets.ModelViewSet):
     queryset = _with_tests(Package)
     serializer_class = PackageSerializer
+    permission_classes = [CanManageLabProducts]
 
 class LabCategoryCRMViewSet(BaseLabViewSet, viewsets.ModelViewSet):
     queryset = LabCategory.objects.all()
     serializer_class = LabCategorySerializer
+    permission_classes = [CanManageLabProducts]
 
 # Client = Read only
 
@@ -237,7 +244,7 @@ def global_search(request):
 
 
 class LabTestBulkUploadAPIView(APIView):
-    permission_classes = [IsAuthenticated]  # CRM-only
+    permission_classes = [CanManageLabProducts]  # CRM "lab_products" users (POST only)
 
     REQUIRED_COLUMNS = [
         "name",

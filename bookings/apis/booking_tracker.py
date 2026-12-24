@@ -1,7 +1,10 @@
 # bookings/apis_crm.py
+from users.permissions import IsStaffUser
 from rest_framework import viewsets, permissions, filters
 from drpathcare.pagination import StandardResultsSetPagination
+from django.db.models import Q
 from bookings.models import BookingActionTracker
+from users.permissions import is_admin_user
 from bookings.serializers import BookingActionTrackerListSerializer
 from bookings.utils.staff_scope import (
     parse_int,
@@ -9,6 +12,9 @@ from bookings.utils.staff_scope import (
     is_view_all,
     resolve_staff_scope,
 )
+
+
+SOFT_DELETE_ACTIONS = ("deactivate", "restore", "document_deactivate", "document_restore")
 
 
 class BookingActionTrackerCRMViewSet(viewsets.ReadOnlyModelViewSet):
@@ -24,7 +30,7 @@ class BookingActionTrackerCRMViewSet(viewsets.ReadOnlyModelViewSet):
     """
     queryset = BookingActionTracker.objects.select_related("booking", "user", "user__role")
     serializer_class = BookingActionTrackerListSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [IsStaffUser]
     pagination_class = StandardResultsSetPagination
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
 
@@ -49,7 +55,16 @@ class BookingActionTrackerCRMViewSet(viewsets.ReadOnlyModelViewSet):
         staff_id = params.get("staff_id")
 
         if booking_id:
+            # A booking's own history shows everything (an inactive booking's
+            # drawer is only reachable by Admins in the CRM).
             qs = qs.filter(booking_id=booking_id)
+        else:
+            # Recent Activity: hide actions on Admin-deactivated bookings,
+            # except the soft-delete audit rows, which Admins keep seeing.
+            hidden = Q(booking__is_active=False)
+            if is_admin_user(self.request.user):
+                hidden &= ~Q(action__in=SOFT_DELETE_ACTIONS)
+            qs = qs.exclude(hidden)
 
         if staff_id not in (None, ""):
             staff_scope = resolve_staff_scope(self.request.user, params)

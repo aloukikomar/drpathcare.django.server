@@ -158,6 +158,14 @@ class VerifyCustomerOTPView(APIView):
 
         # 🧩 Check if user exists
         user = User.objects.filter(mobile=mobile,is_active=True).first()
+        # A deactivated account with this mobile: don't try to create a
+        # second user (mobile is unique, so it would fail with a DB error).
+        if not user and User.objects.filter(mobile=mobile, is_active=False).exists():
+            return Response(
+                {"error": "This account is disabled. Please contact support."},
+                # 400 + "error", like the old failure path the website handles.
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         # 🧩 If user doesn't exist, create from provided info
         if not user:
             user_data = {

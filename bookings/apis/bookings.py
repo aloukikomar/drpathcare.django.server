@@ -32,8 +32,18 @@ from bookings.services.bulk_actions import (
 from rest_framework.exceptions import PermissionDenied
 from bookings.utils.dates import parse_request_date, today_ist
 from bookings.utils.time_slots import validate_time_slot
+from users.permissions import IsAdminRole, IsStaffUser, is_admin_user, is_staff_user
+from django.utils import timezone
 
 logger = logging.getLogger(__name__)
+
+DEACTIVATED_MESSAGE = "Booking is deactivated; restore it first."
+
+
+def ensure_booking_active(booking):
+    """400 for any write on an Admin-deactivated (soft-deleted) booking."""
+    if booking is not None and not booking.is_active:
+        raise ValidationError({"detail": DEACTIVATED_MESSAGE})
 
 
 def _short_date(d):
@@ -63,12 +73,24 @@ def apply_update_follow_up(booking, raw_value, remarks):
 
 
 class BookingViewSet(viewsets.ModelViewSet):
-    queryset = Booking.objects.all().select_related("user", "address", "coupon").prefetch_related("items")
+    queryset = Booking.objects.all().select_related("user", "address", "coupon", "deactivated_by").prefetch_related("items")
     serializer_class = BookingSerializer
     permission_classes = [IsAuthenticated]
     pagination_class = StandardResultsSetPagination
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = ["user__first_name", "user__last_name", "user__mobile", "remarks","user__email"]
+
+    def get_permissions(self):
+        # The website checkout creates bookings here with a customer token
+        # (POST /api/bookings/). Reading is staff only: the response carries
+        # the staff team (names, mobiles, roles) and the action log, and the
+        # website reads its bookings from /api/client/bookings/ instead.
+        # Every edit / bulk action is staff only; hard DELETE is Admin only.
+        if self.action == "create":
+            return [IsAuthenticated()]
+        if self.action in ("destroy", "deactivate", "restore"):
+            return [IsAdminRole()]
+        return [IsStaffUser()]
     ordering_fields = ["created_at", "final_amount", "status", "payment_status","user__email"]
 
     def get_queryset(self):
@@ -81,11 +103,17 @@ class BookingViewSet(viewsets.ModelViewSet):
         else:
             if user_param:
                 qs = qs.filter(user_id=user_param)
+        # Deactivated (soft-deleted) bookings: only an Admin can load one
+        # (retrieve, restore, hard delete); everyone else gets 404, and the
+        # list is always active-only. Writes on them are refused with 400 in
+        # perform_update.
+        if self.action == "list" or not is_admin_user(self.request.user):
+            qs = qs.active()
         if status_param:
             qs = qs.filter(status=status_param)
         return qs.annotate(
                 payment_count=Count("payments", distinct=True),
-                document_count=Count("documents", distinct=True),
+                document_count=Count("documents", filter=Q(documents__is_active=True), distinct=True),
             ).order_by("-created_at")
 
     @transaction.atomic
@@ -97,13 +125,49 @@ class BookingViewSet(viewsets.ModelViewSet):
 
         coupon_id = data.get("coupon")
 
+        customer_checkout = not is_staff_user(self.request.user)
+        if customer_checkout:
+            # A customer can't give themselves an admin discount.
+            data = {k: data.get(k) for k in data.keys()}
+            data["admin_discount"] = 0
+            # ...and may only use their own address and patients.
+            address = serializer.validated_data.get("address")
+            if address is not None and address.user_id != self.request.user.id:
+                raise ValidationError({"address": "Unknown address."})
+            try:
+                patient_ids = {
+                    int(it["patient"]) for it in items_data
+                    if isinstance(it, dict) and it.get("patient") not in (None, "")
+                }
+            except (TypeError, ValueError):
+                raise ValidationError({"items": "Unknown patient."})
+            if patient_ids:
+                from users.models import Patient
+                own = set(
+                    Patient.objects.filter(id__in=patient_ids, user=self.request.user)
+                    .values_list("id", flat=True)
+                )
+                if patient_ids != own:
+                    raise ValidationError({"items": "Unknown patient."})
+
         # ✅ 1. Validate calculations
         ok, result = get_booking_calculations(data, items_data, coupon_id)
         if not ok:
             raise ValidationError({"calculation_error": result})
 
-        # ✅ 2. Create booking
-        booking = serializer.save()
+        # ✅ 2. Create booking (a customer always books for themself)
+        # A customer always books for themself, and a new website booking
+        # always starts open / unpaid whatever the request says.
+        if customer_checkout:
+            booking = serializer.save(
+                user=self.request.user,
+                status="open",
+                customer_status="registered",
+                payment_status="pending",
+                payment_method=None,
+            )
+        else:
+            booking = serializer.save()
 
         # 2️⃣ Assign users AFTER creation
         if self.request.user.role is None:
@@ -151,6 +215,7 @@ class BookingViewSet(viewsets.ModelViewSet):
     @transaction.atomic
     def perform_update(self, serializer):
         booking = serializer.instance
+        ensure_booking_active(booking)
         data = self.request.data
         action_type = data.get("action_type")
         remarks = data.get("remarks", "").strip()
@@ -395,11 +460,66 @@ class BookingViewSet(viewsets.ModelViewSet):
         ser.is_valid(raise_exception=True)
         return Response(run_bulk_action(request.user, ser.validated_data))
 
+    # ------------------------------------------------------------------
+    # Admin soft delete. .update() so no save() signals / notifications
+    # fire; status doesn't change, so the tracker row has no from/to.
+    # ------------------------------------------------------------------
+    def _soft_delete_response(self, booking_id):
+        booking = Booking.objects.select_related("deactivated_by").get(pk=booking_id)
+        from bookings.serializers import _display_name
+        name = _display_name(booking.deactivated_by) if booking.deactivated_by_id else None
+        return Response({
+            "id": str(booking.id),
+            "ref_id": booking.ref_id,
+            "is_active": booking.is_active,
+            "deactivated_at": booking.deactivated_at,
+            "deactivated_by": booking.deactivated_by_id,
+            "deactivated_by_name": name,
+            "deactivation_reason": booking.deactivation_reason,
+        })
+
+    @action(detail=True, methods=["post"], url_path="deactivate")
+    def deactivate(self, request, pk=None):
+        """POST {reason} (required, 3+ chars). Admin only."""
+        booking = self.get_object()
+        reason = str(request.data.get("reason") or "").strip()
+        if len(reason) < 3:
+            raise ValidationError({"reason": "A reason of at least 3 characters is required."})
+        if not booking.is_active:
+            raise ValidationError({"detail": "Booking is already deactivated."})
+        with transaction.atomic():
+            Booking.objects.filter(pk=booking.pk).update(
+                is_active=False,
+                deactivated_at=timezone.now(),
+                deactivated_by=request.user,
+                deactivation_reason=reason,
+            )
+            BookingActionTracker.objects.create(
+                booking_id=booking.pk, user=request.user, action="deactivate", notes=reason,
+            )
+        return self._soft_delete_response(booking.pk)
+
+    @action(detail=True, methods=["post"], url_path="restore")
+    def restore(self, request, pk=None):
+        """POST {reason} (optional). Admin only."""
+        booking = self.get_object()
+        if booking.is_active:
+            raise ValidationError({"detail": "Booking is already active."})
+        reason = str(request.data.get("reason") or "").strip()
+        with transaction.atomic():
+            Booking.objects.filter(pk=booking.pk).update(
+                is_active=True, deactivated_at=None, deactivated_by=None, deactivation_reason="",
+            )
+            BookingActionTracker.objects.create(
+                booking_id=booking.pk, user=request.user, action="restore", notes=reason or "Restored",
+            )
+        return self._soft_delete_response(booking.pk)
+
 
 class BookingItemViewSet(viewsets.ModelViewSet):
     queryset = BookingItem.objects.all().select_related("booking", "patient", "lab_test", "profile", "package")
     serializer_class = BookingItemSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsStaffUser]  # no customer caller; adds/removes items on any booking
     pagination_class = StandardResultsSetPagination
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = ["patient__first_name", "patient__last_name", "lab_test__name", "profile__name", "package__name"]
@@ -421,6 +541,7 @@ class BookingItemViewSet(viewsets.ModelViewSet):
 
     @transaction.atomic
     def perform_create(self, serializer):
+        ensure_booking_active(serializer.validated_data.get("booking"))
         item = serializer.save()
         BookingActionTracker.objects.create(
             booking=item.booking,
@@ -429,9 +550,17 @@ class BookingItemViewSet(viewsets.ModelViewSet):
             notes=f"Item added: {item.id}",
         )
 
+    def perform_update(self, serializer):
+        ensure_booking_active(serializer.instance.booking)
+        new_booking = serializer.validated_data.get("booking")
+        if new_booking is not None:
+            ensure_booking_active(new_booking)
+        serializer.save()
+
     @transaction.atomic
     def perform_destroy(self, instance):
         booking = instance.booking
+        ensure_booking_active(booking)
         instance.delete()
         BookingActionTracker.objects.create(
             booking=booking,

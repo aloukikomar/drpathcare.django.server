@@ -15,6 +15,7 @@ class BookingPublicDetailView(View):
             Booking.objects.select_related("user", "address")
             .prefetch_related("items__lab_test", "items__profile", "items__package"),
             id=booking_id,
+            is_active=True,  # Admin-deactivated bookings -> 404
         )
 
         context = {
