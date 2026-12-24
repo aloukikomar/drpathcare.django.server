@@ -1,17 +1,18 @@
 """Lead management tests (LEADS_SPEC.md §7). External calls (push, Exotel) are mocked."""
 import itertools
+import threading
 from datetime import date, datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest import mock
 
 from django.core.cache import cache
-from django.db import connection
-from django.test import SimpleTestCase, override_settings
+from django.db import connection, transaction
+from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework import serializers
-from rest_framework.test import APITestCase
+from rest_framework.test import APIClient, APITestCase
 
 from bookings.models import Booking
 from lab.models import LabTest, Package
@@ -94,7 +95,6 @@ class FollowUpBucketTests(SimpleTestCase):
 # ==========================================================================
 # API fixtures
 # ==========================================================================
-@override_settings(LEADS_ALLOWED_USER_IDS=[])
 class LeadAPITestBase(APITestCase):
     @classmethod
     def setUpTestData(cls):
@@ -117,11 +117,11 @@ class LeadAPITestBase(APITestCase):
 
         cls.admin = user("Admin", cls.r_admin)
         cls.sm = user("Super", cls.r_sm)
-        cls.manager = user("Manager", cls.r_mgr)
+        cls.manager = user("Manager", cls.r_mgr, cls.sm)
         cls.tl = user("Tina", cls.r_tl, cls.manager)
         cls.agent1 = user("Ravi", cls.r_agent, cls.tl)
         cls.agent2 = user("Asha", cls.r_agent, cls.tl)
-        cls.tl2 = user("Tom", cls.r_tl)
+        cls.tl2 = user("Tom", cls.r_tl, cls.manager)
         cls.agent3 = user("Zed", cls.r_agent, cls.tl2)
         cls.phlebo = user("Phil", cls.r_phlebo)
         cls.verifier = user("Vera", cls.r_verifier)
@@ -295,8 +295,7 @@ class CreateTests(LeadAPITestBase):
         self.assertEqual(r.json(), {
             "code": "duplicate_open_lead",
             "detail": "An open lead already exists for this mobile.",
-            "existing": {"id": existing.id, "ref_id": existing.ref_id, "name": "Asha Verma",
-                         "status": "contacted",
+            "existing": {"id": existing.id, "ref_id": existing.ref_id, "status": "contacted",
                          "assigned_to": {"id": self.agent1.id, "name": "Ravi Test", "role": "Agent"},
                          "can_view": True},
         })
@@ -305,9 +304,12 @@ class CreateTests(LeadAPITestBase):
         existing = self.make_lead(self.agent1, mobile="9876543210")
         r = self.post(self.agent2, "/api/leads/", {"name": "Other", "mobile": "9876543210"})
         self.assertEqual(r.status_code, 409)
-        ex = r.json()["existing"]
-        self.assertEqual((ex["id"], ex["can_view"], ex["ref_id"]), (None, False, existing.ref_id))
-        self.assertEqual(ex["assigned_to"]["id"], self.agent1.id)
+        self.assertEqual(r.json()["existing"], {
+            "id": None, "ref_id": None, "status": None, "can_view": False,
+            "assigned_to": {"id": None, "name": "Ravi Test", "role": "Agent"},
+        })
+        self.assertNotIn(existing.ref_id, r.content.decode())
+        self.assertNotIn("9876543210", r.content.decode())
 
     def test_closed_leads_do_not_block(self):
         self.make_lead(self.agent1, mobile="9876543210", status="lost", lost_reason="other")
@@ -317,7 +319,7 @@ class CreateTests(LeadAPITestBase):
 
     def test_duplicate_race_integrity_error_409(self):
         self.make_lead(self.agent1, mobile="9876543210")
-        with mock.patch("leads.views.raise_if_duplicate"):
+        with mock.patch("leads.views.check_no_open_duplicate"):
             r = self.post(self.agent1, "/api/leads/", {"name": "Abc", "mobile": "9876543210"})
         self.assertEqual(r.status_code, 409)
         self.assertEqual(r.json()["code"], "duplicate_open_lead")
@@ -356,38 +358,242 @@ class CreateTests(LeadAPITestBase):
 # Visibility + list
 # ==========================================================================
 class VisibilityTests(LeadAPITestBase):
+    """PLAN_leads_open_access.md §6: own (created) + assigned to me or anyone below me; Admin all."""
+
     def setUp(self):
         super().setUp()
-        self.l1 = self.make_lead(self.agent1)
-        self.l2 = self.make_lead(self.agent2)
-        self.l3 = self.make_lead(self.agent3)
-        self.ltl = self.make_lead(self.tl)
+        self.outsider = User.objects.create(mobile=next_mobile(), first_name="Out", last_name="Side",
+                                            role=self.r_agent)  # not under SM
+        mk = self.mk
+        self.L1 = mk(self.agent1, self.agent1)
+        self.L2 = mk(self.tl, self.agent2)
+        self.L3 = mk(self.agent3, self.agent3)
+        self.L4 = mk(self.tl, self.agent3)        # T created, gave it to T2's team
+        self.L5 = mk(self.admin, self.agent1)
+        self.L6 = mk(self.sm, self.agent3)
+        self.L7 = mk(self.outsider, self.outsider)
 
-    def test_visibility_by_role(self):
-        self.assertEqual(self.ids(self.get(self.agent1, "/api/leads/")), {self.l1.id})
-        self.assertEqual(self.ids(self.get(self.tl, "/api/leads/")), {self.l1.id, self.l2.id, self.ltl.id})
-        self.assertEqual(self.ids(self.get(self.manager, "/api/leads/")), {self.l1.id, self.l2.id, self.ltl.id})
-        everyone = {self.l1.id, self.l2.id, self.l3.id, self.ltl.id}
-        self.assertEqual(self.ids(self.get(self.admin, "/api/leads/")), everyone)
-        self.assertEqual(self.ids(self.get(self.sm, "/api/leads/")), everyone)
+    def mk(self, creator, assignee, **kw):
+        lead = self.make_lead(assignee, **kw)
+        Lead.objects.filter(pk=lead.pk).update(created_by=creator)
+        lead.created_by = creator
+        return lead
+
+    def expected(self):
+        L = self
+        everything = {L.L1, L.L2, L.L3, L.L4, L.L5, L.L6, L.L7}
+        under_sm = everything - {L.L7}
+        return {
+            self.admin: everything,
+            self.sm: under_sm,
+            self.manager: under_sm,
+            self.tl: {L.L1, L.L2, L.L4, L.L5},
+            self.tl2: {L.L3, L.L4, L.L6},
+            self.agent1: {L.L1, L.L5},
+            self.agent2: {L.L2},
+            self.agent3: {L.L3, L.L4, L.L6},
+            self.outsider: {L.L7},
+        }
+
+    def test_matrix_list_and_masking(self):
+        for viewer, leads in self.expected().items():
+            r = self.get(viewer, "/api/leads/", {"view": "all"})
+            self.assertEqual(self.ids(r), {l.id for l in leads}, viewer.first_name)
+            for row in r.json()["results"]:
+                lead = Lead.objects.get(pk=row["id"])
+                full = viewer.role.name == "Admin" or lead.created_by_id == viewer.id
+                self.assertEqual(row["permissions"]["can_view_mobile"], full, (viewer.first_name, lead.ref_id))
+                if full:
+                    self.assertEqual(row["mobile"], lead.mobile)
+                else:
+                    self.assertNotEqual(row["mobile"], lead.mobile)
+                    self.assertIn("xxxx", row["mobile"])
+                self.assertEqual(row["created_by"]["id"], lead.created_by_id)
+
+    def test_created_by_in_list_rows(self):
+        row = {r["id"]: r for r in self.get(self.tl, "/api/leads/", {"view": "all"}).json()["results"]}
+        self.assertEqual(row[self.L4.id]["created_by"], {"id": self.tl.id, "name": "Tina Test", "role": "Team Lead"})
+        self.assertEqual(row[self.L4.id]["assigned_to"]["id"], self.agent3.id)
+
+    def test_summary_locations_and_check_mobile_agree(self):
+        Lead.objects.filter(pk=self.L1.pk).update(city="Lucknow", state="Uttar Pradesh")
+        Lead.objects.filter(pk=self.L3.pk).update(city="Kanpur", state="Uttar Pradesh", status="lost",
+                                                  lost_reason="other")
+        for viewer, leads in self.expected().items():
+            summary = self.get(viewer, "/api/leads/summary/").json()
+            for key in VIEW_KEYS:
+                count = self.get(viewer, "/api/leads/", {"view": key}).json()["count"]
+                self.assertEqual(summary[key], count, (viewer.first_name, key))
+            self.assertEqual(summary["all"], len(leads))
+            loc = self.get(viewer, "/api/leads/locations/", {"view": "all"}).json()
+            located = {l.id for l in leads} & {self.L1.id, self.L3.id}
+            self.assertEqual(sum(c["count"] for c in loc["cities"]), len(located), viewer.first_name)
+            for lead in (self.L1, self.L2, self.L4, self.L5, self.L6, self.L7):  # open ones
+                r = self.get(viewer, "/api/leads/check-mobile/", {"mobile": lead.mobile}).json()
+                self.assertEqual(r["open_lead"]["can_view"], lead in leads, (viewer.first_name, lead.ref_id))
+            # previous_leads: L3 (lost) only for viewers who can see it
+            r = self.get(viewer, "/api/leads/check-mobile/", {"mobile": self.L3.mobile}).json()
+            self.assertIsNone(r["open_lead"])
+            self.assertEqual(r["previous_leads_count"], int(self.L3 in leads), viewer.first_name)
+
+    def test_search_full_mobile_only_visible(self):
+        self.assertEqual(self.ids(self.get(self.agent1, "/api/leads/", {"view": "all", "search": self.L3.mobile})),
+                         set())
+        self.assertEqual(self.ids(self.get(self.agent3, "/api/leads/", {"view": "all", "search": self.L3.mobile})),
+                         {self.L3.id})
 
     def test_object_endpoints_404_outside_visibility(self):
-        self.assertEqual(self.get(self.agent2, f"/api/leads/{self.l1.id}/").status_code, 404)
-        self.assertEqual(self.patch(self.agent2, f"/api/leads/{self.l1.id}/", {"name": "Hack"}).status_code, 404)
-        self.assertEqual(self.post(self.agent2, f"/api/leads/{self.l1.id}/activities/",
-                                   {"kind": "note", "notes": "x"}).status_code, 404)
-        self.assertEqual(self.get(self.tl, f"/api/leads/{self.l1.id}/").status_code, 200)
+        u, lead = self.agent2, self.L1
+        base = f"/api/leads/{lead.id}/"
+        self.assertEqual(self.get(u, base).status_code, 404)
+        self.assertEqual(self.patch(u, base, {"name": "Hack"}).status_code, 404)
+        self.assertEqual(self.get(u, base + "activities/").status_code, 404)
+        self.assertEqual(self.post(u, base + "activities/", {"kind": "note", "notes": "x"}).status_code, 404)
+        self.assertEqual(self.post(u, base + "status/", {"status": "contacted"}).status_code, 404)
+        self.assertEqual(self.post(u, base + "prepare-conversion/").status_code, 404)
+        # assign: a TL outside the lead's visibility gets 404, not 403
+        self.assertEqual(self.post(self.tl2, base + "assign/", {"assigned_to": self.agent3.id}).status_code, 404)
+        self.assertEqual(self.as_user(u).delete(base).status_code, 403)  # role check comes first
+        self.assertEqual(self.get(self.tl, base).status_code, 200)
+        # the creator who gave the lead away still has it
+        self.assertEqual(self.get(self.tl, f"/api/leads/{self.L4.id}/").status_code, 200)
+        self.assertEqual(self.get(self.agent1, f"/api/leads/{self.L4.id}/").status_code, 404)
+
+    def test_assignee_actions_not_creator(self):
+        base = f"/api/leads/{self.L2.id}/"
+        g2 = self.agent2
+        d = self.get(g2, base).json()
+        self.assertEqual(d["permissions"], {"can_edit": True, "can_assign": False, "can_delete": False,
+                                            "can_convert": True, "can_view_mobile": False,
+                                            "can_edit_mobile": False})
+        self.assertEqual(self.post(g2, base + "activities/", {"kind": "call", "call_outcome": "busy"}).status_code, 201)
+        self.assertEqual(self.post(g2, base + "status/", {"status": "interested"}).status_code, 200)
+        self.assertEqual(self.patch(g2, base, {"remarks": "Wants a morning slot"}).status_code, 200)
+        self.assertEqual(self.patch(g2, base, {"mobile": "9811111111"}).status_code, 403)
+        self.assertEqual(self.post(g2, base + "assign/", {"assigned_to": g2.id}).status_code, 403)
+        self.assertEqual(self.as_user(g2).delete(base).status_code, 403)
+        self.assertEqual(self.post(g2, base + "prepare-conversion/").status_code, 200)
+
+    def test_assign_scopes(self):
+        url = f"/api/leads/{self.L1.id}/assign/"
+        self.assertEqual(self.post(self.tl, url, {"assigned_to": self.agent3.id}).status_code, 400)
+        self.assertEqual(self.post(self.tl, url, {"assigned_to": self.agent2.id}).status_code, 200)
+        self.assertEqual(self.post(self.manager, url, {"assigned_to": self.agent3.id}).status_code, 200)
+        self.assertEqual(self.post(self.manager, url, {"assigned_to": self.outsider.id}).status_code, 400)
+        # D-2: SM can assign to anyone in sales, then keeps seeing it only as creator / via team
+        self.assertEqual(self.post(self.sm, url, {"assigned_to": self.outsider.id}).status_code, 200)
+        self.assertEqual(self.get(self.sm, f"/api/leads/{self.L1.id}/").status_code, 404)
+        r = self.post(self.sm, f"/api/leads/{self.L6.id}/assign/", {"assigned_to": self.outsider.id})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.get(self.sm, f"/api/leads/{self.L6.id}/").status_code, 200)  # creator
 
     def test_staff_scope(self):
-        r = self.get(self.tl, "/api/leads/", {"staff_id": self.agent1.id, "scope": "self"})
-        self.assertEqual(self.ids(r), {self.l1.id})
-        r = self.get(self.tl, "/api/leads/", {"staff_id": self.tl.id, "scope": "team"})
-        self.assertEqual(self.ids(r), {self.l1.id, self.l2.id, self.ltl.id})
+        r = self.get(self.tl, "/api/leads/", {"view": "all", "staff_id": self.agent1.id, "scope": "self"})
+        self.assertEqual(self.ids(r), {self.L1.id, self.L5.id})
+        r = self.get(self.tl, "/api/leads/", {"view": "all", "staff_id": self.tl.id, "scope": "team"})
+        self.assertEqual(self.ids(r), {self.L1.id, self.L2.id, self.L5.id})  # L4 is assigned outside
         self.assertEqual(self.get(self.tl, "/api/leads/", {"staff_id": self.agent3.id}).status_code, 403)
         self.assertEqual(self.get(self.tl, "/api/leads/", {"staff_id": "x"}).status_code, 400)
         self.assertEqual(self.get(self.tl, "/api/leads/", {"scope": "bogus"}).status_code, 400)
-        r = self.get(self.admin, "/api/leads/", {"staff_id": self.tl2.id, "scope": "team"})
-        self.assertEqual(self.ids(r), {self.l3.id})
+        r = self.get(self.admin, "/api/leads/", {"view": "all", "staff_id": self.tl2.id, "scope": "team"})
+        self.assertEqual(self.ids(r), {self.L3.id, self.L4.id, self.L6.id})
+        # SM picking someone outside their branch only narrows what they can already see
+        r = self.get(self.sm, "/api/leads/", {"view": "all", "staff_id": self.outsider.id})
+        self.assertEqual(self.ids(r), set())
+
+    def test_call_connect_lead(self):
+        with mock.patch("bookings.apis.call_connect.requests.post") as post:
+            post.return_value = SimpleNamespace(status_code=200, text="ok")
+            r = self.post(self.agent2, "/api/calls/connect/", {"call_type": "lead", "lead_id": self.L2.id})
+            self.assertEqual(r.status_code, 200, r.content)
+            self.assertIn("xxxx", r.json()["to"])             # assignee, not creator: masked
+            self.assertEqual(post.call_args.kwargs["data"]["To"], self.L2.mobile)
+            r = self.post(self.tl, "/api/calls/connect/", {"call_type": "lead", "lead_id": self.L2.id})
+            self.assertEqual(r.json()["to"], self.L2.mobile)  # creator: full
+            r = self.post(self.agent1, "/api/calls/connect/", {"call_type": "lead", "lead_id": self.L2.id})
+            self.assertEqual(r.json(), {"lead_id": "Invalid lead"})
+            self.assertEqual(post.call_count, 2)
+
+
+class NonSalesForbiddenTests(LeadAPITestBase):
+    def test_every_endpoint_403(self):
+        lead = self.make_lead(self.agent1)
+        base = f"/api/leads/{lead.id}/"
+        calls = [
+            ("get", "/api/leads/", None), ("post", "/api/leads/", {"name": "Xy", "mobile": "9876543210"}),
+            ("get", "/api/leads/summary/", None), ("get", "/api/leads/locations/", None),
+            ("get", "/api/leads/check-mobile/", {"mobile": "9876543210"}),
+            ("get", "/api/leads/assignable-staff/", None), ("post", "/api/leads/from-enquiry/", {"enquiry_id": 1}),
+            ("get", base, None), ("patch", base, {"name": "X"}), ("delete", base, None),
+            ("get", base + "activities/", None), ("post", base + "activities/", {"kind": "note", "notes": "x"}),
+            ("post", base + "status/", {"status": "lost"}), ("post", base + "assign/", {"assigned_to": 1}),
+            ("post", base + "prepare-conversion/", {}), ("post", base + "convert/", {"booking_ref": "x"}),
+        ]
+        for u in (self.phlebo, self.verifier, self.customer):
+            c = self.as_user(u)
+            for method, url, data in calls:
+                if method == "get":
+                    r = c.get(url, data or {})
+                elif method == "delete":
+                    r = c.delete(url)
+                else:
+                    r = getattr(c, method)(url, data or {}, format="json")
+                self.assertEqual(r.status_code, 403, (u.first_name, method, url))
+        self.assertTrue(Lead.objects.filter(pk=lead.pk).exists())
+
+
+class OpenAccessTests(LeadAPITestBase):
+    def test_every_sales_role_by_default(self):
+        for u in (self.admin, self.sm, self.manager, self.tl, self.agent1):
+            self.assertEqual(self.get(u, "/api/leads/").status_code, 200, u.first_name)
+
+    def test_lead_team_ids_ignores_view_all(self):
+        from .services import lead_team_ids
+        self.assertEqual(lead_team_ids(self.sm), {self.sm.id, self.manager.id, self.tl.id, self.agent1.id,
+                                                  self.agent2.id, self.tl2.id, self.agent3.id})
+        self.assertEqual(lead_team_ids(self.agent1), {self.agent1.id})
+        self.assertEqual(self.sm.get_assigned_users, None)  # bookings/dashboard behaviour unchanged
+
+
+class StaffOptionsForLeadsTests(LeadAPITestBase):
+    url = "/api/crm/dashboard/staff-options/"
+
+    def opts(self, user, **params):
+        r = self.get(user, self.url, params)
+        self.assertEqual(r.status_code, 200, r.content)
+        return r.json()
+
+    def test_for_leads(self):
+        outsider = User.objects.create(mobile=next_mobile(), first_name="Out", role=self.r_agent)
+        # without for=leads a view_all SM sees all staff (unchanged)
+        d = self.opts(self.sm)
+        self.assertTrue(d["is_view_all"])
+        self.assertIn(outsider.id, {o["id"] for o in d["options"]})
+        d = self.opts(self.sm, **{"for": "leads"})
+        self.assertFalse(d["is_view_all"])
+        self.assertEqual({o["id"] for o in d["options"]},
+                         {self.sm.id, self.manager.id, self.tl.id, self.agent1.id, self.agent2.id,
+                          self.tl2.id, self.agent3.id})
+        self.assertEqual(d["default"], {"staff_id": self.sm.id, "scope": "team"})
+        self.assertTrue(d["can_filter"])
+        # Admin keeps everything
+        d = self.opts(self.admin, **{"for": "leads"})
+        self.assertTrue(d["is_view_all"])
+        self.assertIn(outsider.id, {o["id"] for o in d["options"]})
+        # TL: own team; Agent: just themselves, no filter
+        d = self.opts(self.tl, **{"for": "leads"})
+        self.assertEqual({o["id"] for o in d["options"]}, {self.tl.id, self.agent1.id, self.agent2.id})
+        d = self.opts(self.agent1, **{"for": "leads"})
+        self.assertEqual(([o["id"] for o in d["options"]], d["can_filter"]), ([self.agent1.id], False))
+
+
+class SoftLaunchAllowListTests(LeadAPITestBase):
+    def test_settings_override_still_narrows_access(self):
+        with override_settings(LEADS_ALLOWED_USER_IDS=[self.agent1.id]):
+            self.client.force_authenticate(self.agent1)
+            self.assertEqual(self.client.get("/api/leads/").status_code, 200)
+            self.client.force_authenticate(self.admin)
+            self.assertEqual(self.client.get("/api/leads/").status_code, 403)
 
 
 class ListTests(LeadAPITestBase):
@@ -599,7 +805,10 @@ class EditTests(LeadAPITestBase):
         other = self.make_lead(self.agent2, mobile="9123456789")
         r = self.patch(self.agent1, self.url(), {"mobile": "9123456789"})
         self.assertEqual(r.status_code, 409)
-        self.assertEqual(r.json()["existing"]["ref_id"], other.ref_id)
+        self.assertEqual(r.json()["existing"]["can_view"], False)
+        self.assertEqual(r.json()["existing"]["assigned_to"]["name"], "Asha Test")
+        r = self.patch(self.tl, self.url(), {"name": "Via TL"})
+        self.assertEqual(r.status_code, 200)
         r = self.patch(self.agent1, self.url(), {"mobile": "9000000001"})
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["customer_id"], self.customer.id)
@@ -760,6 +969,8 @@ class StatusTests(LeadAPITestBase):
         other = self.make_lead(self.agent2, mobile="9876543210")
         r = self.post(self.agent1, self.url, {"status": "new"})
         self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["existing"]["can_view"], False)
+        r = self.post(self.tl, self.url, {"status": "new"})
         self.assertEqual(r.json()["existing"]["ref_id"], other.ref_id)
         self.lead.refresh_from_db()
         self.assertEqual(self.lead.status, "lost")
@@ -793,7 +1004,7 @@ class AssignTests(LeadAPITestBase):
     def test_closed_lead(self):
         self.lead.status = "lost"
         self.lead.save()
-        r = self.post(self.admin, self.url, {"assigned_to": self.agent3.id})
+        r = self.post(self.tl, self.url, {"assigned_to": self.agent2.id})
         self.assertEqual(r.json()["code"], "lead_closed")
 
 
@@ -931,11 +1142,12 @@ class CheckMobileTests(LeadAPITestBase):
     def test_invalid(self):
         r = self.get(self.agent1, "/api/leads/check-mobile/", {"mobile": "123"}).json()
         self.assertEqual(r, {"mobile": "123", "valid": False, "open_lead": None, "customer": None,
-                             "closed_leads_count": 0})
+                             "previous_leads": [], "previous_leads_count": 0})
 
     def test_open_lead_customer_closed_count(self):
         lead = self.make_lead(self.agent2, mobile="9000000001", status="contacted")
-        self.make_lead(self.agent1, mobile="9000000001", status="lost")
+        lost = self.make_lead(self.agent1, mobile="9000000001", status="lost")
+        self.make_lead(self.agent3, mobile="9000000001", status="converted")  # not visible to agent1
         self.make_booking(self.customer, self.agent1)
         r = self.get(self.agent1, "/api/leads/check-mobile/", {"mobile": "+91 90000 00001"}).json()
         self.assertEqual(r["mobile"], "9000000001")
@@ -943,7 +1155,10 @@ class CheckMobileTests(LeadAPITestBase):
         self.assertEqual(r["open_lead"]["can_view"], False)
         self.assertIsNone(r["open_lead"]["id"])
         self.assertEqual(r["customer"], {"id": self.customer.id, "name": "Cust Test", "bookings_count": 1})
-        self.assertEqual(r["closed_leads_count"], 1)
+        self.assertEqual(r["previous_leads"], [{"id": lost.id, "ref_id": lost.ref_id, "status": "lost",
+                                                "assigned_to": {"id": self.agent1.id, "name": "Ravi Test",
+                                                                "role": "Agent"}}])
+        self.assertEqual(r["previous_leads_count"], 1)
         r = self.get(self.tl, "/api/leads/check-mobile/", {"mobile": "9000000001"}).json()
         self.assertEqual((r["open_lead"]["id"], r["open_lead"]["can_view"]), (lead.id, True))
         r = self.get(self.tl, "/api/leads/check-mobile/", {"mobile": "9000000001", "exclude": lead.id}).json()
@@ -1018,9 +1233,11 @@ class FromEnquiryTests(LeadAPITestBase):
         r = self.post(self.agent1, "/api/leads/from-enquiry/", {"enquiry_id": self.enq.id})
         self.assertEqual(r.status_code, 409)
         self.assertEqual(r.json()["code"], "enquiry_already_converted")
-        self.assertEqual(r.json()["existing"]["id"], None)
-        self.assertEqual(r.json()["existing"]["ref_id"], lead.ref_id)
-        self.assertFalse(r.json()["existing"]["can_view"])
+        self.assertEqual(r.json()["existing"], {
+            "id": None, "ref_id": None, "status": None, "can_view": False,
+            "assigned_to": {"id": None, "name": "Zed Test", "role": "Agent"},
+        })
+        self.assertNotIn(lead.ref_id, r.content.decode())
 
     def test_invalid_mobile(self):
         self.enq.mobile = "12345"
@@ -1044,10 +1261,330 @@ class CallConnectLeadTests(LeadAPITestBase):
             self.assertEqual(post.call_count, 1)
 
 
-class SoftLaunchAllowListTests(LeadAPITestBase):
-    def test_only_allow_listed_users_can_use_leads(self):
-        with override_settings(LEADS_ALLOWED_USER_IDS=[self.agent1.id]):
-            self.client.force_authenticate(self.agent1)
-            self.assertEqual(self.client.get("/api/leads/").status_code, 200)
-            self.client.force_authenticate(self.admin)
-            self.assertEqual(self.client.get("/api/leads/").status_code, 403)
+# ==========================================================================
+# §7 Duplicates (open leads only) and existing customers
+# ==========================================================================
+class LeadNumbersUnitTests(SimpleTestCase):
+    def test_lead_numbers(self):
+        from .services import lead_numbers
+        self.assertEqual(lead_numbers("9000000002", "+91 9000000001"), ["9000000001", "9000000002"])
+        self.assertEqual(lead_numbers("9000000002", "919000000002"), ["9000000002"])
+        self.assertEqual(lead_numbers("9000000002", "09000000003"), ["9000000002", "9000000003"])
+        self.assertEqual(lead_numbers("9000000002", "12345"), ["9000000002"])
+        self.assertEqual(lead_numbers("9000000002", ""), ["9000000002"])
+        self.assertEqual(lead_numbers("", None), [])
+
+    def test_alt_mobile_norm_set_on_save(self):
+        lead = Lead(alt_mobile="919000000001")
+        with mock.patch("django.db.models.Model.save") as save:
+            lead.save(update_fields=["alt_mobile"])
+        self.assertEqual(lead.alt_mobile_norm, "9000000001")
+        self.assertEqual(sorted(save.call_args.kwargs["update_fields"]), ["alt_mobile", "alt_mobile_norm"])
+        lead = Lead(alt_mobile="12345")
+        with mock.patch("django.db.models.Model.save"):
+            lead.save()
+        self.assertEqual(lead.alt_mobile_norm, "")
+
+
+class DuplicateRuleTests(LeadAPITestBase):
+    N1, N2, N3, N4 = "9111000001", "9111000002", "9111000003", "9111000004"
+
+    def create(self, user, mobile, **extra):
+        return self.post(user, "/api/leads/", {"name": "Some One", "mobile": mobile, **extra})
+
+    def test_payload_redaction_unit(self):
+        from .services import existing_payload
+        lead = self.make_lead(self.agent1, mobile=self.N1, name="Secret Name")
+        hidden = existing_payload(lead, self.agent2)
+        self.assertEqual(hidden, {"id": None, "ref_id": None, "status": None, "can_view": False,
+                                  "assigned_to": {"id": None, "name": "Ravi Test", "role": "Agent"}})
+        shown = existing_payload(lead, self.admin)
+        self.assertEqual(set(shown), {"id", "ref_id", "status", "assigned_to", "can_view"})
+        self.assertTrue(shown["can_view"])
+        self.assertNotIn("Secret Name", str(shown))
+
+    def test_open_lead_blocks_everyone(self):
+        existing = self.make_lead(self.agent1, mobile=self.N1, status="interested", name="Secret Name")
+        r = self.create(self.agent2, self.N1)
+        self.assertEqual(r.status_code, 409)
+        body = r.content.decode()
+        self.assertEqual(r.json()["existing"]["can_view"], False)
+        self.assertEqual(r.json()["existing"]["assigned_to"], {"id": None, "name": "Ravi Test", "role": "Agent"})
+        for secret in (existing.ref_id, "Secret Name", self.N1):
+            self.assertNotIn(secret, body)
+        for u in (self.tl, self.admin):  # T is G1's TL; Admin is blocked too
+            r = self.create(u, self.N1)
+            self.assertEqual(r.status_code, 409, u.first_name)
+            ex = r.json()["existing"]
+            self.assertEqual((ex["can_view"], ex["id"], ex["ref_id"], ex["status"]),
+                             (True, existing.id, existing.ref_id, "interested"))
+        self.assertEqual(Lead.objects.count(), 1)
+
+    def test_converted_and_lost_never_block(self):
+        conv = self.make_lead(self.agent1, mobile=self.N1, status="converted")
+        r = self.create(self.agent2, self.N1)
+        self.assertEqual(r.status_code, 201)
+        new_id = r.json()["id"]
+        r = self.get(self.agent2, "/api/leads/check-mobile/", {"mobile": self.N1, "exclude": new_id}).json()
+        self.assertEqual((r["previous_leads"], r["previous_leads_count"], r["open_lead"]), ([], 0, None))
+        r = self.get(self.tl, "/api/leads/check-mobile/", {"mobile": self.N1, "exclude": new_id}).json()
+        self.assertEqual([p["id"] for p in r["previous_leads"]], [conv.id])
+        Lead.objects.filter(pk=new_id).update(status="lost", lost_reason="other")
+        r = self.create(self.agent3, self.N1)
+        self.assertEqual(r.status_code, 201)
+
+    def test_reopen_rules(self):
+        lost = self.make_lead(self.agent1, mobile=self.N1, status="lost", lost_reason="other")
+        url = f"/api/leads/{lost.id}/status/"
+        other = self.create(self.agent2, self.N1).json()
+        r = self.post(self.agent1, url, {"status": "new"})
+        self.assertEqual(r.status_code, 409)
+        Lead.objects.filter(pk=other["id"]).update(status="lost", lost_reason="other")
+        r = self.post(self.agent1, url, {"status": "new"})
+        self.assertEqual(r.status_code, 200)
+        # reopen is also blocked through the alt number
+        lost2 = self.make_lead(self.agent1, mobile=self.N2, alt_mobile=self.N3, status="lost", lost_reason="other")
+        self.make_lead(self.agent2, mobile=self.N3)
+        r = self.post(self.agent1, f"/api/leads/{lost2.id}/status/", {"status": "contacted"})
+        self.assertEqual(r.status_code, 409)
+
+    def test_alt_cross_matching(self):
+        self.make_lead(self.agent1, mobile=self.N1)
+        r = self.create(self.agent1, self.N2, alt_mobile="+91 " + self.N1)
+        self.assertEqual(r.status_code, 409)
+        self.make_lead(self.agent1, mobile=self.N4, alt_mobile=self.N3)
+        r = self.create(self.agent1, "0" + self.N3)
+        self.assertEqual(r.status_code, 409)
+        r = self.get(self.agent1, "/api/leads/check-mobile/", {"mobile": self.N3}).json()
+        self.assertTrue(r["open_lead"]["can_view"])
+        r = self.get(self.agent1, "/api/leads/check-mobile/", {"mobile": "9111000099", "alt": self.N3}).json()
+        self.assertIsNotNone(r["open_lead"])
+
+    def test_only_closed_match_by_alt_allows(self):
+        self.make_lead(self.agent1, mobile=self.N4, alt_mobile=self.N3, status="converted")
+        r = self.create(self.agent2, self.N3)
+        self.assertEqual(r.status_code, 201)
+        r = self.create(self.agent2, self.N2, alt_mobile=self.N4)
+        self.assertEqual(r.status_code, 201)
+
+    def test_patch_numbers(self):
+        mine = self.make_lead(self.agent1, mobile=self.N1)
+        self.make_lead(self.agent2, mobile=self.N2)
+        self.make_lead(self.agent2, mobile=self.N3, status="lost", lost_reason="other")
+        url = f"/api/leads/{mine.id}/"
+        self.assertEqual(self.patch(self.agent1, url, {"mobile": self.N2}).status_code, 409)
+        self.assertEqual(self.patch(self.agent1, url, {"alt_mobile": self.N2}).status_code, 409)
+        self.assertEqual(self.patch(self.agent1, url, {"mobile": self.N3}).status_code, 200)
+        r = self.patch(self.agent1, url, {"alt_mobile": "91" + self.N1})
+        self.assertEqual(r.status_code, 200)
+        mine.refresh_from_db()
+        self.assertEqual((mine.mobile, mine.alt_mobile_norm), (self.N3, self.N1))
+        # an unrelated edit doesn't re-check numbers
+        self.assertEqual(self.patch(self.agent1, url, {"name": "Renamed"}).status_code, 200)
+
+    def test_customer_details_masked_for_non_creator(self):
+        lead = self.create(self.tl, self.customer.mobile, assigned_to=self.agent2.id).json()
+        self.assertEqual(lead["customer"]["id"], self.customer.id)
+        url = f"/api/leads/{lead['id']}/"
+        g2 = self.get(self.agent2, url).json()["customer"]
+        self.assertEqual(g2["name"], "Cust Test")
+        self.assertIn("xxxx", g2["mobile"])
+        self.assertEqual(self.get(self.tl, url).json()["customer"]["mobile"], self.customer.mobile)
+        self.assertEqual(self.get(self.admin, url).json()["customer"]["mobile"], self.customer.mobile)
+        prep = self.post(self.agent2, url + "prepare-conversion/").json()
+        self.assertFalse(prep["created_customer"])
+        self.assertIn("xxxx", prep["customer"]["mobile"])
+
+    def test_admin_assigns_converted_lead(self):
+        lead = self.make_lead(self.agent1, status="converted")
+        url = f"/api/leads/{lead.id}/assign/"
+        self.assertTrue(self.get(self.admin, f"/api/leads/{lead.id}/").json()["permissions"]["can_assign"])
+        self.assertFalse(self.get(self.tl, f"/api/leads/{lead.id}/").json()["permissions"]["can_assign"])
+        r = self.post(self.tl, url, {"assigned_to": self.agent2.id})
+        self.assertEqual((r.status_code, r.json()["code"]), (400, "lead_closed"))
+        r = self.post(self.admin, url, {"assigned_to": self.agent2.id})
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual((r.json()["status"], r.json()["assigned_to"]["id"]), ("converted", self.agent2.id))
+        self.assertEqual(LeadActivity.objects.get(lead=lead).kind, "assignment")
+
+
+class ExistingCustomerTests(LeadAPITestBase):
+    def customer_count(self, mobile):
+        return User.objects.filter(role__isnull=True, mobile__in=[mobile, "91" + mobile, "+91" + mobile]).count()
+
+    def test_existing_customer_never_blocks(self):
+        self.make_booking(self.customer, self.agent1)
+        r = self.get(self.agent1, "/api/leads/check-mobile/", {"mobile": self.customer.mobile}).json()
+        self.assertEqual((r["open_lead"], r["customer"]["bookings_count"]), (None, 1))
+        r = self.post(self.agent1, "/api/leads/", {"name": "Cust", "mobile": self.customer.mobile})
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(r.json()["customer_id"], self.customer.id)
+
+    def test_repeat_cycle(self):
+        c = self.customer
+        direct = self.make_booking(c, self.agent1)
+        r = self.post(self.agent1, "/api/leads/", {"name": "Cust", "mobile": c.mobile})
+        l1 = r.json()["id"]
+        self.assertEqual(r.json()["customer_id"], c.id)
+        prep = self.post(self.agent1, f"/api/leads/{l1}/prepare-conversion/").json()
+        self.assertEqual((prep["created_customer"], prep["customer"]["id"]), (False, c.id))
+        b2 = self.make_booking(c, self.agent1)
+        r = self.post(self.agent1, f"/api/leads/{l1}/convert/", {"booking_id": str(b2.id)})
+        self.assertEqual(r.json()["status"], "converted")
+        r = self.post(self.agent1, "/api/leads/", {"name": "Cust again", "mobile": c.mobile})
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(r.json()["customer_id"], c.id)
+        self.assertEqual(self.customer_count(c.mobile), 1)
+        self.assertTrue(direct.pk)
+
+    def test_customer_under_alt_number(self):
+        before = User.objects.count()
+        r = self.post(self.agent1, "/api/leads/", {"name": "Cust", "mobile": "9000000005",
+                                                   "alt_mobile": "+91 " + self.customer.mobile})
+        self.assertEqual(r.status_code, 201)
+        lead_id = r.json()["id"]
+        self.assertEqual(r.json()["customer_id"], self.customer.id)
+        Lead.objects.filter(pk=lead_id).update(customer=None)  # prepare must find it again via alt
+        prep = self.post(self.agent1, f"/api/leads/{lead_id}/prepare-conversion/").json()
+        self.assertEqual((prep["created_customer"], prep["customer"]["id"]), (False, self.customer.id))
+        self.assertEqual(User.objects.count(), before)
+        r = self.get(self.agent1, "/api/leads/check-mobile/", {"mobile": "9000000006", "alt": self.customer.mobile})
+        self.assertEqual(r.json()["customer"]["id"], self.customer.id)
+
+    def test_patch_alt_relinks_customer(self):
+        lead = self.make_lead(self.agent1, mobile="9000000007")
+        r = self.patch(self.agent1, f"/api/leads/{lead.id}/", {"alt_mobile": self.customer.mobile})
+        self.assertEqual(r.json()["customer_id"], self.customer.id)
+
+    def test_enquiry_user_customer(self):
+        enq = Enquiry.objects.create(name="Enq", mobile="9000000008", enquiry="x", agent=self.agent1,
+                                     user=self.customer)
+        r = self.post(self.agent1, "/api/leads/from-enquiry/", {"enquiry_id": enq.id})
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(r.json()["customer_id"], self.customer.id)
+
+    def test_convert_existing_customer_lead(self):
+        r = self.post(self.agent1, "/api/leads/", {"name": "Cust", "mobile": self.customer.mobile})
+        lead_id = r.json()["id"]
+        before = User.objects.count()
+        self.post(self.agent1, f"/api/leads/{lead_id}/prepare-conversion/")
+        booking = self.make_booking(self.customer, self.agent1)
+        r = self.post(self.agent1, f"/api/leads/{lead_id}/convert/", {"booking_id": str(booking.id)})
+        self.assertEqual((r.status_code, r.json()["status"], r.json()["customer_id"]),
+                         (200, "converted", self.customer.id))
+        self.assertEqual(User.objects.count(), before)
+
+    def test_convert_booking_under_alt_account(self):
+        alt_acc = User.objects.create(mobile="919000000009", first_name="Alt")
+        lead = self.make_lead(self.agent1, mobile="9000000010", alt_mobile="9000000009", customer=self.customer)
+        unrelated = User.objects.create(mobile="9000000011", first_name="Other")
+        r = self.post(self.agent1, f"/api/leads/{lead.id}/convert/",
+                      {"booking_id": str(self.make_booking(unrelated, self.agent1).id)})
+        self.assertEqual(r.json()["code"], "booking_mismatch")
+        booking = self.make_booking(alt_acc, self.agent1)
+        r = self.post(self.agent1, f"/api/leads/{lead.id}/convert/", {"booking_id": str(booking.id)})
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(r.json()["customer_id"], alt_acc.id)
+
+    def test_convert_two_accounts_same_person(self):
+        a = User.objects.create(mobile="9000000012", first_name="A")
+        b = User.objects.create(mobile="919000000012", first_name="B")
+        lead = self.make_lead(self.agent1, mobile="9000000012", customer=a)
+        r = self.post(self.agent1, f"/api/leads/{lead.id}/convert/",
+                      {"booking_id": str(self.make_booking(b, self.agent1).id)})
+        self.assertEqual((r.status_code, r.json()["customer_id"]), (200, b.id))
+
+    def test_staff_booking_user_never_matches(self):
+        lead = self.make_lead(self.agent1, mobile=self.agent2.mobile)
+        r = self.post(self.agent1, f"/api/leads/{lead.id}/convert/",
+                      {"booking_id": str(self.make_booking(self.agent2, self.agent1).id)})
+        self.assertEqual(r.json()["code"], "booking_mismatch")
+
+
+class LeadsDedupeCommandTests(LeadAPITestBase):
+    def run_cmd(self, *args):
+        from io import StringIO
+        from django.core.management import call_command
+        out = StringIO()
+        call_command("leads_dedupe", *args, stdout=out)
+        return out.getvalue()
+
+    def test_report_then_apply(self):
+        # Mobile vs mobile open duplicates are impossible (DB constraint); alt matches are not.
+        first = self.make_lead(self.agent1, mobile="9222000001")
+        second = self.make_lead(self.agent2, mobile="9222000002", alt_mobile="9222000001")
+        conv = self.make_lead(self.agent3, mobile="9222000003", alt_mobile="9222000001", status="converted")
+        Lead.objects.filter(pk=second.pk).update(created_at=first.created_at + timedelta(minutes=5))
+        alone = self.make_lead(self.agent1, mobile="9222000004")
+
+        out = self.run_cmd()
+        self.assertIn(first.ref_id, out)
+        self.assertIn(second.ref_id, out)
+        self.assertNotIn(conv.ref_id, out)
+        self.assertNotIn(alone.ref_id, out)
+        self.assertNotIn("9222000", out)
+        self.assertIn("Report only", out)
+        self.assertEqual(set(Lead.objects.values_list("status", flat=True)), {"new", "converted"})
+
+        out = self.run_cmd("--apply")
+        self.assertNotIn("9222000", out)
+        first.refresh_from_db(); second.refresh_from_db(); conv.refresh_from_db()
+        self.assertEqual(first.status, "new")
+        self.assertEqual((second.status, second.lost_reason, second.duplicate_of_id), ("lost", "duplicate", first.id))
+        self.assertEqual(conv.status, "converted")
+        self.assertEqual(Lead.objects.count(), 4)
+        self.assertTrue(LeadActivity.objects.filter(lead=second, kind="lost").exists())
+        self.assertTrue(LeadActivity.objects.filter(lead=first, kind="note").exists())
+        self.assertIn("No duplicate open leads", self.run_cmd())
+
+
+class DuplicateConcurrencyTests(TransactionTestCase):
+    """Real concurrent transactions (separate DB connections per thread)."""
+
+    def setUp(self):
+        cache.clear()
+        p = mock.patch("notifications.signals.send_expo_push_notification")
+        p.start()
+        self.addCleanup(p.stop)
+        role = Role.objects.create(name="Agent")
+        self.a1 = User.objects.create(mobile="9333000001", first_name="A1", role=role)
+        self.a2 = User.objects.create(mobile="9333000002", first_name="A2", role=role)
+
+    def post_in_thread(self, user, payload, results, barrier=None):
+        def run():
+            try:
+                client = APIClient()
+                client.force_authenticate(user)
+                if barrier:
+                    barrier.wait(timeout=5)
+                results.append(client.post("/api/leads/", payload, format="json").status_code)
+            finally:
+                connection.close()
+        t = threading.Thread(target=run)
+        t.start()
+        return t
+
+    def test_simultaneous_posts_same_mobile(self):
+        results, barrier = [], threading.Barrier(2)
+        threads = [self.post_in_thread(u, {"name": "Xyz", "mobile": "9444000004"}, results, barrier)
+                   for u in (self.a1, self.a2)]
+        for t in threads:
+            t.join(15)
+        self.assertEqual(sorted(results), [201, 409])
+        self.assertEqual(Lead.objects.filter(mobile="9444000004").count(), 1)
+
+    def test_mobile_vs_alt_waits_for_the_lock(self):
+        # Another transaction holds the number's lock and has an uncommitted
+        # lead with it as the alt number: the POST must wait, then see it -> 409.
+        from .services import check_no_open_duplicate
+        results = []
+        with transaction.atomic():
+            check_no_open_duplicate(["9444000004"], self.a1)
+            Lead.objects.create(name="Held", mobile="9444000005", alt_mobile="9444000004",
+                                assigned_to=self.a1, assigned_at=timezone.now(), created_by=self.a1)
+            t = self.post_in_thread(self.a2, {"name": "Xyz", "mobile": "9444000004"}, results)
+            t.join(1.0)
+            self.assertTrue(t.is_alive(), "the second writer should be blocked on the advisory lock")
+        t.join(15)
+        self.assertEqual(results, [409])
+        self.assertEqual(Lead.objects.count(), 1)

@@ -1,3 +1,4 @@
+import re
 from decimal import Decimal
 
 from django.conf import settings
@@ -15,6 +16,19 @@ from .constants import (
 )
 
 
+MOBILE_RE = re.compile(r"^[6-9]\d{9}$")
+
+
+def canonical_mobile(raw) -> str:
+    """10-digit Indian mobile with +91 / 91 / 0 stripped, or "" when it isn't one."""
+    digits = re.sub(r"\D", "", str(raw or ""))
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[-10:]
+    elif len(digits) == 11 and digits.startswith("0"):
+        digits = digits[-10:]
+    return digits if MOBILE_RE.match(digits) else ""
+
+
 class Lead(models.Model):
     """A prospective booking (see LEADS_SPEC.md §2.2)."""
 
@@ -23,6 +37,11 @@ class Lead(models.Model):
     name = models.CharField(max_length=120)
     mobile = models.CharField(max_length=10, db_index=True)
     alt_mobile = models.CharField(max_length=15, blank=True, default="")
+    # Normalised alt_mobile (blank unless a valid Indian mobile); set on every save.
+    # Lets the open-duplicate check match mobile vs alt (PLAN_leads_open_access.md §7.3).
+    # db_default: the column has a DB-level default too, so code that predates it
+    # (e.g. old code running after the migration) can still insert leads.
+    alt_mobile_norm = models.CharField(max_length=10, blank=True, default="", db_default="", db_index=True)
     email = models.EmailField(null=True, blank=True)
     gender = models.CharField(max_length=10, blank=True, default="")
     age = models.PositiveSmallIntegerField(null=True, blank=True)
@@ -72,6 +91,9 @@ class Lead(models.Model):
         "bookings.Booking", null=True, blank=True, on_delete=models.SET_NULL, related_name="lead",
     )
     converted_at = models.DateTimeField(null=True, blank=True)
+    duplicate_of = models.ForeignKey(
+        "self", null=True, blank=True, on_delete=models.SET_NULL, related_name="duplicates",
+    )
     converted_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
         related_name="converted_leads",
@@ -96,6 +118,14 @@ class Lead(models.Model):
 
     def __str__(self):
         return f"{self.ref_id or self.pk} {self.name} ({self.mobile})"
+
+    def save(self, *args, **kwargs):
+        self.alt_mobile_norm = canonical_mobile(self.alt_mobile)
+        update_fields = kwargs.get("update_fields")
+        if update_fields is not None and "alt_mobile" in update_fields \
+                and "alt_mobile_norm" not in update_fields:
+            kwargs["update_fields"] = list(update_fields) + ["alt_mobile_norm"]
+        super().save(*args, **kwargs)
 
     @property
     def is_open(self):

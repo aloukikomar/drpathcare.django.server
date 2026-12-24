@@ -1,9 +1,11 @@
 """Lead management constants. The CRM mirrors these exactly (src/utils/leads.ts)."""
 
 SALES_ROLES = ["Admin", "Super Manager", "Manager", "Team Lead", "Agent"]   # may access leads / be assignees
-# Soft launch: only these user ids may use leads (settings.LEADS_ALLOWED_USER_IDS
-# overrides; an empty list = every sales role). Owner-only for now.
-LEADS_ALLOWED_USER_IDS_DEFAULT = [1]
+# Optional allow-list of user ids on top of SALES_ROLES. [] = every sales role
+# (open access, PLAN_leads_open_access.md BE-2). settings.LEADS_ALLOWED_USER_IDS
+# still overrides this, so access can be narrowed again (e.g. [1]) without a deploy
+# of this file.
+LEADS_ALLOWED_USER_IDS_DEFAULT = []
 ASSIGNER_ROLES = ["Admin", "Super Manager", "Manager", "Team Lead"]           # may (re)assign to others
 DELETE_ROLES = ["Admin"]
 

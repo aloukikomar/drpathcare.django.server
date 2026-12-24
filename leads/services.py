@@ -1,17 +1,17 @@
 """Lead business rules shared by the views (LEADS_SPEC.md §3, §5)."""
-import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.db import connection
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework import serializers
 
 from bookings.utils.dates import IST, ist_day_bounds
-from bookings.utils.staff_scope import display_name, is_view_all
+from bookings.utils.staff_scope import display_name, get_descendant_ids, is_view_all
 
 from .constants import (
     LEADS_ALLOWED_USER_IDS_DEFAULT,
@@ -21,9 +21,8 @@ from .constants import (
     OPEN_STATUSES,
     SALES_ROLES,
 )
-from .models import Lead, LeadActivity, LeadItem
+from .models import MOBILE_RE, Lead, LeadActivity, LeadItem, canonical_mobile
 
-MOBILE_RE = re.compile(r"^[6-9]\d{9}$")
 MOBILE_ERROR = "Enter a valid 10-digit Indian mobile number."
 
 
@@ -40,14 +39,15 @@ class LeadError(Exception):
 # Mobile
 # --------------------------------------------------------------------------
 def normalize_mobile(raw) -> str:
-    digits = re.sub(r"\D", "", str(raw or ""))
-    if len(digits) == 12 and digits.startswith("91"):
-        digits = digits[-10:]
-    elif len(digits) == 11 and digits.startswith("0"):
-        digits = digits[-10:]
-    if not MOBILE_RE.match(digits):
+    digits = canonical_mobile(raw)
+    if not digits:
         raise serializers.ValidationError({"mobile": [MOBILE_ERROR]})
     return digits
+
+
+def lead_numbers(mobile, alt_mobile="") -> list:
+    """Sorted, de-duplicated normalised numbers of a lead: mobile + alt when valid."""
+    return sorted({n for n in (canonical_mobile(mobile), canonical_mobile(alt_mobile)) if n})
 
 
 def mobile_variants(m: str):
@@ -56,12 +56,24 @@ def mobile_variants(m: str):
 
 def link_customer(mobile: str):
     """Customer (role NULL) owning this mobile, or None. Never a staff user (§3.5)."""
+    if not mobile:
+        return None
     User = get_user_model()
     return (
         User.objects.filter(role__isnull=True, mobile__in=mobile_variants(mobile))
         .order_by("id")
         .first()
     )
+
+
+def link_customer_for(mobile, alt_mobile=""):
+    """Customer for the lead's mobile, else for its alt number when that is valid (BE-E1)."""
+    customer = link_customer(canonical_mobile(mobile))
+    if customer is None:
+        alt = canonical_mobile(alt_mobile)
+        if alt and alt != canonical_mobile(mobile):
+            customer = link_customer(alt)
+    return customer
 
 
 # --------------------------------------------------------------------------
@@ -84,11 +96,27 @@ def is_lead_user(user) -> bool:
     return not allowed or user.id in allowed
 
 
+def is_leads_admin(user) -> bool:
+    return role_name(user) == "Admin"
+
+
+def lead_team_ids(user) -> set:
+    """The user plus every staff member below them (any depth), ignoring view_all.
+
+    Unlike User.get_assigned_users (used by bookings / dashboard), a view_all
+    role such as Super Manager gets only their own branch here.
+    """
+    return {user.id} | get_descendant_ids([user.id])
+
+
 def visible_leads_for(user):
+    """Admin: every lead. Other sales roles: leads they created, plus leads
+    assigned to them or anyone below them (PLAN_leads_open_access.md BE-1)."""
     if not is_lead_user(user):
         return Lead.objects.none()
-    ids = user.get_assigned_users
-    return Lead.objects.all() if ids is None else Lead.objects.filter(assigned_to_id__in=ids)
+    if is_leads_admin(user):
+        return Lead.objects.all()
+    return Lead.objects.filter(Q(created_by=user) | Q(assigned_to_id__in=lead_team_ids(user)))
 
 
 def assignable_staff_for(user):
@@ -267,22 +295,73 @@ def set_items(lead, resolved) -> None:
 # --------------------------------------------------------------------------
 # Duplicates (§3.7)
 # --------------------------------------------------------------------------
-def find_open_duplicate(mobile, exclude_id=None):
-    qs = Lead.objects.filter(mobile=mobile, status__in=OPEN_STATUSES).select_related("assigned_to__role")
+def matching_leads(numbers, exclude_id=None):
+    """Leads whose mobile or normalised alt matches any of `numbers`."""
+    if not numbers:
+        return Lead.objects.none()
+    qs = Lead.objects.filter(Q(mobile__in=numbers) | Q(alt_mobile_norm__in=numbers))
     if exclude_id:
         qs = qs.exclude(pk=exclude_id)
-    return qs.first()
+    return qs
 
 
-def existing_payload(existing, requester, force_hidden=False):
-    can_view = (not force_hidden) and visible_leads_for(requester).filter(pk=existing.pk).exists()
+def find_open_duplicate(numbers, exclude_id=None):
+    """Oldest open lead sharing any of `numbers` (mobile or alt), or None."""
+    return (
+        matching_leads(numbers, exclude_id).filter(status__in=OPEN_STATUSES)
+        .select_related("assigned_to__role").order_by("created_at", "id").first()
+    )
+
+
+def lock_numbers(numbers) -> None:
+    """Transaction-scoped advisory lock per number (sorted, so no deadlocks).
+
+    The partial unique constraint covers mobile vs mobile only; this serialises
+    concurrent writers so mobile vs alt can't race either. Must run inside
+    transaction.atomic().
+    """
+    if connection.vendor != "postgresql":
+        return
+    with connection.cursor() as cur:
+        for n in sorted(set(numbers)):
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ["lead-phone:" + n])
+
+
+def check_no_open_duplicate(numbers, requester, exclude_id=None) -> None:
+    """409 duplicate_open_lead when another OPEN lead shares a number (BE-D2).
+
+    Closed (converted / lost) leads and existing customers never block.
+    """
+    numbers = sorted(set(numbers))
+    lock_numbers(numbers)
+    existing = find_open_duplicate(numbers, exclude_id)
+    if existing:
+        raise LeadError(duplicate_payload(existing, requester), status=409)
+
+
+def existing_payload(existing, requester) -> dict:
+    """What a caller may learn about another lead (§7.4).
+
+    Visible to the caller: id, ref_id, status and the assignee.
+    Not visible: the assignee's name and role only (no ref, customer name or number).
+    """
+    can_view = visible_leads_for(requester).filter(pk=existing.pk).exists()
+    assignee = existing.assigned_to
+    if can_view:
+        return {
+            "id": existing.id,
+            "ref_id": existing.ref_id,
+            "status": existing.status,
+            "assigned_to": staff_ref(assignee),
+            "can_view": True,
+        }
     return {
-        "id": existing.id if can_view else None,
-        "ref_id": existing.ref_id,
-        "name": existing.name,
-        "status": existing.status,
-        "assigned_to": staff_ref(existing.assigned_to),
-        "can_view": can_view,
+        "id": None,
+        "ref_id": None,
+        "status": None,
+        "assigned_to": {"id": None, "name": display_name(assignee), "role": role_name(assignee)}
+        if assignee else None,
+        "can_view": False,
     }
 
 
@@ -294,10 +373,22 @@ def duplicate_payload(existing, requester) -> dict:
     }
 
 
-def raise_if_duplicate(mobile, requester, exclude_id=None):
-    existing = find_open_duplicate(mobile, exclude_id)
-    if existing:
-        raise LeadError(duplicate_payload(existing, requester), status=409)
+def previous_leads_for(numbers, requester, exclude_id=None, limit=5):
+    """Closed leads sharing a number that the requester can see (information only)."""
+    if not numbers:
+        return [], 0
+    qs = (
+        visible_leads_for(requester)
+        .filter(Q(mobile__in=numbers) | Q(alt_mobile_norm__in=numbers))
+        .exclude(status__in=OPEN_STATUSES)
+    )
+    if exclude_id:
+        qs = qs.exclude(pk=exclude_id)
+    rows = qs.select_related("assigned_to__role").order_by("-created_at", "-id")[:limit]
+    return [
+        {"id": l.id, "ref_id": l.ref_id, "status": l.status, "assigned_to": staff_ref(l.assigned_to)}
+        for l in rows
+    ], qs.count()
 
 
 def closed_error(lead) -> LeadError:

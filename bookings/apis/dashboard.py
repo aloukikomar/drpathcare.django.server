@@ -209,7 +209,12 @@ class DashboardStaffOptionsAPIView(APIView):
     permission_classes = [IsStaffUser]
 
     def get(self, request):
-        return Response(build_staff_options(request.user))
+        # ?for=leads: Leads visibility is own team for everyone but Admin
+        # (leads.services.lead_team_ids), so offer only that team.
+        for_leads = (request.query_params.get("for") or "").strip().lower() == "leads"
+        role = getattr(request.user, "role", None)
+        team_only = for_leads and not (role and role.name == "Admin")
+        return Response(build_staff_options(request.user, team_only=team_only))
 
 
 # --------------------------------------------------

@@ -23,7 +23,6 @@ from .constants import (
     ASSIGNER_ROLES,
     DELETE_ROLES,
     FOLLOW_UP_VIEWS,
-    OPEN_STATUSES,
     SALES_ROLES,
     STATUS_VALUES,
     VIEW_KEYS,
@@ -44,18 +43,22 @@ from .services import (
     LeadError,
     assign_ref_id,
     assignable_staff_for,
+    canonical_mobile,
+    check_no_open_duplicate,
     closed_error,
     duplicate_payload,
     existing_payload,
     find_open_duplicate,
     follow_up_bounds,
     follow_up_q,
+    is_leads_admin,
     item_keys,
-    link_customer,
+    lead_numbers,
+    link_customer_for,
     log_activity,
     mobile_variants,
     normalize_mobile,
-    raise_if_duplicate,
+    previous_leads_for,
     resolve_items,
     role_name,
     set_items,
@@ -139,9 +142,10 @@ class LeadViewSet(
         return ctx
 
     def get_queryset(self):
-        qs = visible_leads_for(self.request.user)
         if self.action == "list":
             qs = self.filtered_leads(self.request.query_params, with_view=True)
+        else:
+            qs = visible_leads_for(self.request.user)
         return annotate_lead_qs(qs)
 
     def detail_data(self, lead_id):
@@ -294,13 +298,13 @@ class LeadViewSet(
         if "state" in data:
             lead.state = data["state"]
 
-    def _save_guarding_duplicates(self, fn, mobile, exclude_id=None):
+    def _save_guarding_duplicates(self, fn, numbers, exclude_id=None):
         """Run fn() atomically; the partial unique constraint race -> 409."""
         try:
             with transaction.atomic():
                 return fn()
         except IntegrityError:
-            existing = find_open_duplicate(mobile, exclude_id)
+            existing = find_open_duplicate(numbers, exclude_id)
             if existing:
                 raise LeadError(duplicate_payload(existing, self.request.user), status=409)
             raise
@@ -315,14 +319,16 @@ class LeadViewSet(
         assignee = self._resolve_assignee(data.get("assigned_to"))
         resolved = resolve_items(data.get("items"))
         mobile = data["mobile"]
-        raise_if_duplicate(mobile, request.user)
+        alt_mobile = data.get("alt_mobile") or ""
+        numbers = lead_numbers(mobile, alt_mobile)
 
         def _create():
+            check_no_open_duplicate(numbers, request.user)
             now = timezone.now()
             lead = Lead(
                 name=data["name"],
                 mobile=mobile,
-                alt_mobile=data.get("alt_mobile") or "",
+                alt_mobile=alt_mobile,
                 email=data.get("email"),
                 gender=data.get("gender") or "",
                 age=data.get("age"),
@@ -335,7 +341,7 @@ class LeadViewSet(
                 preferred_time_slot=data.get("preferred_time_slot") or "",
                 next_follow_up_at=data.get("next_follow_up_at"),
                 remarks=data.get("remarks") or "",
-                customer=link_customer(mobile),
+                customer=link_customer_for(mobile, alt_mobile),
             )
             self._apply_location(lead, {k: data[k] for k in ("pincode", "city", "state") if k in data})
             lead.save()
@@ -347,7 +353,7 @@ class LeadViewSet(
             )
             return lead
 
-        lead = self._save_guarding_duplicates(_create, mobile)
+        lead = self._save_guarding_duplicates(_create, numbers)
         return Response(self.detail_data(lead.pk), status=status.HTTP_201_CREATED)
 
     def partial_update(self, request, pk=None):
@@ -376,9 +382,11 @@ class LeadViewSet(
             lead = self.get_lead()
             if not lead.is_open:
                 raise closed_error(lead)
-            mobile_changed = "mobile" in data and data["mobile"] != lead.mobile
-            if mobile_changed:
-                raise_if_duplicate(data["mobile"], request.user, exclude_id=lead.pk)
+            new_mobile = data["mobile"] if "mobile" in data else lead.mobile
+            new_alt = (data.get("alt_mobile") or "") if "alt_mobile" in data else lead.alt_mobile
+            numbers_changed = lead_numbers(new_mobile, new_alt) != lead_numbers(lead.mobile, lead.alt_mobile)
+            if numbers_changed:
+                check_no_open_duplicate(lead_numbers(new_mobile, new_alt), request.user, exclude_id=lead.pk)
 
             def _update():
                 tracked = EDITABLE_FIELDS + ["location_id"]
@@ -393,8 +401,8 @@ class LeadViewSet(
                         value = value or "other"
                     setattr(lead, f, value)
                 self._apply_location(lead, {k: data[k] for k in ("pincode", "city", "state") if k in data})
-                if mobile_changed:
-                    lead.customer = link_customer(lead.mobile)
+                if numbers_changed:
+                    lead.customer = link_customer_for(lead.mobile, lead.alt_mobile)
 
                 changed = [f for f in tracked if getattr(lead, f) != before[f]]
                 changed = ["location" if f == "location_id" else f for f in changed]
@@ -408,7 +416,7 @@ class LeadViewSet(
                 if changed:
                     log_activity(lead, request.user, "edit", meta={"changed": changed})
 
-            self._save_guarding_duplicates(_update, lead.mobile, exclude_id=lead.pk)
+            self._save_guarding_duplicates(_update, lead_numbers(new_mobile, new_alt), exclude_id=lead.pk)
         return Response(self.detail_data(lead.pk))
 
     def destroy(self, request, pk=None):
@@ -497,7 +505,8 @@ class LeadViewSet(
                     notes=lead.lost_note or notes, meta={"lost_reason": lead.lost_reason},
                 )
             elif old == "lost":
-                raise_if_duplicate(lead.mobile, request.user, exclude_id=lead.pk)
+                check_no_open_duplicate(lead_numbers(lead.mobile, lead.alt_mobile), request.user,
+                                        exclude_id=lead.pk)
                 lead.lost_reason, lead.lost_note, lead.lost_at = "", "", None
                 lead.save()
                 log_activity(lead, request.user, "reopened", from_status=old, to_status=new, notes=notes)
@@ -507,8 +516,8 @@ class LeadViewSet(
             return lead
 
         get_object_or_404(visible_leads_for(request.user), pk=pk)
-        mobile = Lead.objects.values_list("mobile", flat=True).get(pk=pk)
-        lead = self._save_guarding_duplicates(_apply, mobile, exclude_id=pk)
+        mobile, alt = Lead.objects.values_list("mobile", "alt_mobile").get(pk=pk)
+        lead = self._save_guarding_duplicates(_apply, lead_numbers(mobile, alt), exclude_id=pk)
         return Response(self.detail_data(lead.pk))
 
     # ------------------------------------------------------------------
@@ -527,7 +536,9 @@ class LeadViewSet(
 
         with transaction.atomic():
             lead = self.get_lead()
-            if not lead.is_open:
+            # Admins may also reassign closed leads (e.g. fix the incentive on a
+            # converted lead); the status is unchanged (BE-D4).
+            if not lead.is_open and not is_leads_admin(request.user):
                 raise closed_error(lead)
             assignee = assignable_staff_for(request.user).select_related("role").filter(id=assignee_id).first()
             if assignee is None:
@@ -567,7 +578,7 @@ class LeadViewSet(
             if customer is not None and customer.role_id is not None:
                 customer = None  # never a staff account
             if customer is None:
-                customer = link_customer(lead.mobile)
+                customer = link_customer_for(lead.mobile, lead.alt_mobile)
             if customer is None:
                 if User.objects.filter(mobile__in=mobile_variants(lead.mobile), role__isnull=False).exists():
                     raise ValidationError({"mobile": ["This mobile belongs to a staff account."]})
@@ -648,12 +659,13 @@ class LeadViewSet(
             if booking.status == "cancelled":
                 raise ValidationError({"booking": ["Cancelled bookings can't be linked."]})
             if booking.user_id != lead.customer_id:
-                same_mobile = False
-                if lead.customer_id is None:
-                    try:
-                        same_mobile = normalize_mobile(booking.user.mobile) == lead.mobile
-                    except ValidationError:
-                        same_mobile = False
+                # Same person under another account: a customer whose number is the
+                # lead's mobile or alt (BE-E2).
+                bu = booking.user
+                same_mobile = (
+                    bu is not None and bu.role_id is None
+                    and canonical_mobile(bu.mobile) in lead_numbers(lead.mobile, lead.alt_mobile)
+                )
                 if not same_mobile:
                     raise LeadError({"code": "booking_mismatch",
                                      "detail": "This booking belongs to a different customer."})
@@ -693,22 +705,22 @@ class LeadViewSet(
     @action(detail=False, methods=["get"], url_path="check-mobile")
     def check_mobile(self, request):
         raw = request.query_params.get("mobile") or ""
+        alt = canonical_mobile(request.query_params.get("alt"))
         try:
             mobile = normalize_mobile(raw)
         except ValidationError:
             return Response({"mobile": raw, "valid": False, "open_lead": None, "customer": None,
-                             "closed_leads_count": 0})
+                             "previous_leads": [], "previous_leads_count": 0})
         exclude = request.query_params.get("exclude")
         try:
             exclude = int(exclude) if exclude else None
         except ValueError:
             raise ValidationError({"exclude": ["Must be an integer."]})
 
-        existing = find_open_duplicate(mobile, exclude)
-        customer = link_customer(mobile)
-        closed = Lead.objects.filter(mobile=mobile).exclude(status__in=OPEN_STATUSES)
-        if exclude:
-            closed = closed.exclude(pk=exclude)
+        numbers = lead_numbers(mobile, alt)
+        existing = find_open_duplicate(numbers, exclude)
+        customer = link_customer_for(mobile, alt)
+        previous, previous_count = previous_leads_for(numbers, request.user, exclude_id=exclude)
         return Response({
             "mobile": mobile,
             "valid": True,
@@ -717,7 +729,8 @@ class LeadViewSet(
                 "id": customer.id, "name": display_name(customer),
                 "bookings_count": customer.bookings.count(),
             } if customer else None,
-            "closed_leads_count": closed.count(),
+            "previous_leads": previous,
+            "previous_leads_count": previous_count,
         })
 
     @action(detail=False, methods=["get"], url_path="assignable-staff")
@@ -760,11 +773,11 @@ class LeadViewSet(
             raise LeadError({
                 "code": "enquiry_already_converted",
                 "detail": "A lead already exists for this enquiry.",
-                "existing": existing_payload(existing, request.user, force_hidden=True),
+                "existing": existing_payload(existing, request.user),
             }, status=409)
 
         mobile = normalize_mobile(enquiry.mobile)
-        raise_if_duplicate(mobile, request.user)
+        numbers = [mobile]
 
         raw_assignee = request.data.get("assigned_to")
         if raw_assignee not in (None, ""):
@@ -777,9 +790,10 @@ class LeadViewSet(
             else:
                 assignee = request.user
 
-        customer = enquiry.user if (enquiry.user_id and enquiry.user.role_id is None) else link_customer(mobile)
+        customer = enquiry.user if (enquiry.user_id and enquiry.user.role_id is None) else link_customer_for(mobile)
 
         def _create():
+            check_no_open_duplicate(numbers, request.user)
             now = timezone.now()
             lead = Lead.objects.create(
                 name=(enquiry.name or "").strip()[:120] or mobile,
@@ -801,5 +815,5 @@ class LeadViewSet(
             enquiry.save(update_fields=["is_active"])
             return lead
 
-        lead = self._save_guarding_duplicates(_create, mobile)
+        lead = self._save_guarding_duplicates(_create, numbers)
         return Response(self.detail_data(lead.pk), status=status.HTTP_201_CREATED)

@@ -203,10 +203,14 @@ def staff_bookings_q(scope: StaffScope) -> Q:
     return q
 
 
-def build_staff_options(viewer) -> dict:
-    """Payload for GET /api/crm/dashboard/staff-options/."""
+def build_staff_options(viewer, team_only: bool = False) -> dict:
+    """Payload for GET /api/crm/dashboard/staff-options/.
+
+    team_only: ignore view_all and list only the viewer + staff below them
+    (`?for=leads` for everyone except Admin; PLAN_leads_open_access.md BE-3).
+    """
     User = get_user_model()
-    view_all = is_view_all(viewer)
+    view_all = is_view_all(viewer) and not team_only
 
     staff_qs = User.objects.filter(role__isnull=False, is_active=True).select_related("role")
 

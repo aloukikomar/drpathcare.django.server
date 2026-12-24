@@ -166,7 +166,8 @@ class LeadDetailSerializer(LeadListSerializer):
         is_open = obj.status in OPEN_STATUSES
         return {
             "can_edit": is_open,
-            "can_assign": is_open and role in ASSIGNER_ROLES,
+            # Admins may also reassign closed leads (BE-D4); others open leads only.
+            "can_assign": (is_open and role in ASSIGNER_ROLES) or role == "Admin",
             "can_delete": role in DELETE_ROLES,
             "can_convert": is_open,
             "can_view_mobile": can_view_lead_mobile(request, obj),
