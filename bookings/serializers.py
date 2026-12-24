@@ -84,7 +84,7 @@ def _display_name(user):
     if not user:
         return None
     name = f"{user.first_name or ''} {user.last_name or ''}".strip()
-    return name or user.email or user.mobile or f"User {user.pk}"
+    return name or user.email or mask_mobile(user.mobile) or f"User {user.pk}"
 
 
 class SoftDeleteFieldsMixin(serializers.Serializer):

@@ -4,6 +4,7 @@ import re
 from rest_framework import serializers
 
 from bookings.utils.staff_scope import display_name
+from users.utils import can_see_full_mobiles, mask_for
 
 from .constants import (
     ASSIGNER_ROLES,
@@ -35,12 +36,25 @@ LIST_FIELDS = [
     "pincode", "items_count", "items_preview", "estimated_value", "preferred_date",
     "preferred_time_slot", "next_follow_up_at", "follow_up_state", "last_activity_at",
     "last_note", "customer_id", "booking", "lost_reason", "created_by", "created_at",
+    "permissions",
 ]
 DETAIL_FIELDS = LIST_FIELDS + [
     "alt_mobile", "email", "gender", "age", "address_line", "location", "remarks",
     "lost_note", "lost_at", "converted_at", "converted_by", "enquiry_id", "customer",
-    "items", "permissions", "updated_at",
+    "items", "updated_at",
 ]
+
+
+def can_view_lead_mobile(request, lead):
+    """Full lead mobile / alt_mobile (and its customer's mobile): Admin or the lead's creator."""
+    user = getattr(request, "user", None) if request is not None else None
+    if user is None or not getattr(user, "is_authenticated", False):
+        return False
+    return can_see_full_mobiles(user) or (lead.created_by_id is not None and lead.created_by_id == user.pk)
+
+
+# Same people may change them (PLAN_mobile_masking.md rule 3).
+can_edit_lead_mobile = can_view_lead_mobile
 
 
 class LeadListSerializer(serializers.ModelSerializer):
@@ -54,10 +68,23 @@ class LeadListSerializer(serializers.ModelSerializer):
     last_note = serializers.SerializerMethodField()
     customer_id = serializers.IntegerField(read_only=True, allow_null=True)
     booking = serializers.SerializerMethodField()
+    permissions = serializers.SerializerMethodField()
 
     class Meta:
         model = Lead
         fields = LIST_FIELDS
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get("request")
+        for f in ("mobile", "alt_mobile"):
+            if f in data:
+                data[f] = mask_for(request, data[f], owner=instance.created_by_id)
+        return data
+
+    def get_permissions(self, obj):
+        # List rows only say whether the mobile is shown in full.
+        return {"can_view_mobile": can_view_lead_mobile(self.context.get("request"), obj)}
 
     def _bounds(self):
         b = self.context.get("bounds")
@@ -111,7 +138,10 @@ class LeadDetailSerializer(LeadListSerializer):
         c = obj.customer
         if c is None:
             return None
-        return {"id": c.id, "name": display_name(c), "mobile": c.mobile}
+        return {
+            "id": c.id, "name": display_name(c),
+            "mobile": mask_for(self.context.get("request"), c.mobile, owner=obj.created_by_id),
+        }
 
     def get_items(self, obj):
         out = []
@@ -139,6 +169,8 @@ class LeadDetailSerializer(LeadListSerializer):
             "can_assign": is_open and role in ASSIGNER_ROLES,
             "can_delete": role in DELETE_ROLES,
             "can_convert": is_open,
+            "can_view_mobile": can_view_lead_mobile(request, obj),
+            "can_edit_mobile": can_edit_lead_mobile(request, obj),
         }
 
 

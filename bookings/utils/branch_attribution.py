@@ -13,6 +13,8 @@ Rule, for a selected person X:
 from collections import deque
 from typing import Dict, Optional
 
+from users.utils import mask_mobile
+
 from django.contrib.auth import get_user_model
 
 
@@ -24,7 +26,7 @@ def load_staff_tree() -> Dict[int, dict]:
             "parent_id": u["parent_id"],
             "role": u["role__name"],
             "is_active": u["is_active"],
-            "name": f"{u['first_name'] or ''} {u['last_name'] or ''}".strip() or u["mobile"] or f"User {u['id']}",
+            "name": f"{u['first_name'] or ''} {u['last_name'] or ''}".strip() or mask_mobile(u["mobile"]) or f"User {u['id']}",
         }
         for u in get_user_model().objects.filter(role__isnull=False).values(
             "id", "parent_id", "role__name", "is_active", "first_name", "last_name", "mobile"

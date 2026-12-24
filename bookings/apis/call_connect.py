@@ -13,6 +13,7 @@ from bookings.models import Booking
 from notifications.models import Enquiry
 from notifications.utils.whatsapp_utils import send_whatsapp_template
 from users.permissions import IsStaffUser
+from users.utils import can_see_full_mobiles, mask_for
 
 
 class CallConnectAPIView(APIView):
@@ -26,6 +27,7 @@ class CallConnectAPIView(APIView):
 
         from_number = request.user.mobile
         to_number = None
+        to_owner = None  # whose number may be shown in full besides Admins (lead creator)
 
         # -------------------------
         # Resolve TO number
@@ -55,6 +57,7 @@ class CallConnectAPIView(APIView):
             if not lead:
                 raise ValidationError({"lead_id": "Invalid lead"})
             to_number = lead.mobile
+            to_owner = lead.created_by_id
 
         elif call_type == "customer":
             user_id = request.data.get("user_id")
@@ -62,6 +65,17 @@ class CallConnectAPIView(APIView):
             if not user:
                 raise ValidationError({"user_id": "Invalid user"})
             to_number = user.mobile
+
+        elif call_type == "old_data":
+            # CRM OldLeads: the server looks up the legacy row's number.
+            from users.models import OldData
+            old_data_id = request.data.get("old_data_id")
+            old = None
+            if str(old_data_id or "").isdigit():
+                old = OldData.objects.filter(id=old_data_id).first()
+            if not old:
+                raise ValidationError({"old_data_id": "Invalid old data"})
+            to_number = old.mobile
 
         elif call_type == "customer-booking":
             booking_id = request.data.get("booking_id")
@@ -85,7 +99,7 @@ class CallConnectAPIView(APIView):
                     "success": True,
                     "call_type": call_type,
                     "from": from_number,
-                    "to": to_number,
+                    "to": mask_for(request, to_number),
                 }
             )
 
@@ -112,20 +126,17 @@ class CallConnectAPIView(APIView):
         response = requests.post(url, data=payload, timeout=10)
 
         if response.status_code not in (200, 201):
-            return Response(
-                {
-                    "success": False,
-                    "message": "Call initiation failed",
-                    "exotel_response": response.text,
-                },
-                status=400,
-            )
+            body = {"success": False, "message": "Call initiation failed"}
+            # Raw Exotel text echoes both numbers: Admins only.
+            if can_see_full_mobiles(request.user):
+                body["exotel_response"] = response.text
+            return Response(body, status=400)
 
         return Response(
             {
                 "success": True,
                 "call_type": call_type,
                 "from": from_number,
-                "to": to_number,
+                "to": mask_for(request, to_number, owner=to_owner),
             }
         )

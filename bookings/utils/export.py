@@ -41,11 +41,12 @@ class ExportFunctions:
         
         return obj_dict.get('view_stack')[-1] if obj_dict.get('view_stack') else ''
 
-def generate_booking_excel_and_email(queryset, user_email, serializer_class):
+def generate_booking_excel_and_email(queryset, user_email, serializer_class, context=None):
+    """Without a context (no request) mobiles in the sheet are masked."""
     def run():
         try:
             # 1. Serialize
-            serializer = serializer_class(queryset, many=True)
+            serializer = serializer_class(queryset, many=True, context=context or {})
             serialized_data = serializer.data
             
             wb = Workbook()

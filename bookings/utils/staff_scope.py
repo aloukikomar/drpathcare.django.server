@@ -28,6 +28,8 @@ from django.contrib.auth import get_user_model
 from django.db.models import Q
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
+from users.utils import mask_mobile
+
 SCOPE_SELF = "self"
 SCOPE_TEAM = "team"
 VALID_SCOPES = (SCOPE_SELF, SCOPE_TEAM)
@@ -39,7 +41,8 @@ def is_view_all(user) -> bool:
 
 
 def display_name(user) -> str:
-    return (user.full_name or "").strip() or (user.mobile or "") or f"User {user.id}"
+    # Name fallback: the masked mobile (never the full number; PLAN_mobile_masking.md).
+    return (user.full_name or "").strip() or (mask_mobile(user.mobile) or "") or f"User {user.id}"
 
 
 def get_descendant_ids(root_ids: Iterable[int]) -> Set[int]:

@@ -148,7 +148,7 @@ class EnquiryViewSet(viewsets.ModelViewSet):
             enquiry = serializer.save(agent=agent)
 
         return Response(
-            EnquirySerializer(enquiry).data,
+            EnquirySerializer(enquiry, context=self.get_serializer_context()).data,
             status=status.HTTP_201_CREATED
         )
 

@@ -17,6 +17,7 @@ from rest_framework.response import Response
 from bookings.utils.dates import created_in
 from bookings.utils.staff_scope import display_name, resolve_staff_scope
 from drpathcare.pagination import StandardResultsSetPagination
+from users.utils import guard_mobile_write, mask_for, mask_mobile, mutable_copy, should_mask_mobile_for
 
 from .constants import (
     ASSIGNER_ROLES,
@@ -37,6 +38,7 @@ from .serializers import (
     LeadWriteSerializer,
     PrepareConversionSerializer,
     StatusChangeSerializer,
+    can_edit_lead_mobile,
 )
 from .services import (
     LeadError,
@@ -352,7 +354,20 @@ class LeadViewSet(
         bad = {f: ["Use the dedicated action to change this."] for f in PATCH_FORBIDDEN if f in request.data}
         if bad:
             raise ValidationError(bad)
-        ser = LeadWriteSerializer(data=request.data, partial=True)
+        payload = request.data
+        if "mobile" in payload or "alt_mobile" in payload:
+            # Mobile edit rule (PLAN_mobile_masking.md BE-4), before validation:
+            # a masked / unchanged echo is dropped for everyone; any other
+            # value needs an Admin or the lead's creator.
+            current = get_object_or_404(visible_leads_for(request.user), pk=pk)
+            allowed = can_edit_lead_mobile(request, current)
+            payload = mutable_copy(payload)
+            for f in ("mobile", "alt_mobile"):
+                guard_mobile_write(
+                    payload, f, getattr(current, f), allowed,
+                    "Only an Admin or the lead's creator can change this number.",
+                )
+        ser = LeadWriteSerializer(data=payload, partial=True)
         ser.is_valid(raise_exception=True)
         data = ser.validated_data
         resolved = resolve_items(data.get("items")) if "items" in data else None
@@ -587,7 +602,8 @@ class LeadViewSet(
         return Response({
             "customer": {
                 "id": customer.id, "first_name": customer.first_name, "last_name": customer.last_name,
-                "mobile": customer.mobile, "email": customer.email, "gender": customer.gender,
+                "mobile": mask_for(request, customer.mobile, owner=lead.created_by_id),
+                "email": customer.email, "gender": customer.gender,
                 "age": customer.age,
             },
             "patient": {
@@ -717,7 +733,11 @@ class LeadViewSet(
             _me=Case(When(id=request.user.id, then=Value(0)), default=Value(1), output_field=IntegerField())
         ).order_by("_me", Lower("first_name"), Lower("last_name"), "id")[:50]
         return Response({"results": [
-            {"id": u.id, "name": display_name(u), "role": role_name(u), "mobile": u.mobile} for u in qs
+            {
+                "id": u.id, "name": display_name(u), "role": role_name(u),
+                "mobile": mask_mobile(u.mobile) if should_mask_mobile_for(request, u) else u.mobile,
+            }
+            for u in qs
         ]})
 
     @action(detail=False, methods=["post"], url_path="from-enquiry")

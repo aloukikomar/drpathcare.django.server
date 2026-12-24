@@ -3,7 +3,14 @@ from rest_framework import serializers
 from .models import Notification
 from .models import Enquiry
 from users.models import User,Role
-from users.utils import mask_mobile, should_mask_mobile_for
+from users.utils import (
+    can_see_full_mobiles,
+    guard_mobile_write,
+    mask_for,
+    mask_mobile,
+    mutable_copy,
+    should_mask_mobile_for,
+)
 
 class NotificationSerializer(serializers.ModelSerializer):
     recipient_mobile = serializers.SerializerMethodField()
@@ -35,6 +42,25 @@ class EnquirySerializer(serializers.ModelSerializer):
     class Meta:
         model = Enquiry
         fields = "__all__"
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data["mobile"] = mask_for(self.context.get("request"), data.get("mobile"))
+        return data
+
+    def to_internal_value(self, data):
+        # Editing (CRM / mobile app): only an Admin may change the number; a
+        # masked or unchanged echo is dropped. Public create is unchanged.
+        if self.instance is not None and hasattr(data, "get") and "mobile" in data:
+            request = self.context.get("request")
+            data = mutable_copy(data)
+            guard_mobile_write(
+                data, "mobile", self.instance.mobile,
+                can_see_full_mobiles(getattr(request, "user", None)),
+                "Only an Admin can change a mobile number.",
+                restore=not self.partial,
+            )
+        return super().to_internal_value(data)
 
     def get_lead_id(self, obj):
         # Reverse OneToOne (leads.Lead.enquiry) raises when no lead exists.

@@ -167,5 +167,5 @@ class BookingBulkUpdateViewSet(GenericViewSet):
         )
 
         return Response(
-            BookingSerializer(booking).data
+            BookingSerializer(booking, context={"request": request}).data
         )

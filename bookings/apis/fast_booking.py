@@ -1,4 +1,4 @@
-from users.permissions import IsStaffUser, is_admin_user
+from users.permissions import IsAdminRole, IsStaffUser, is_admin_user
 from datetime import timedelta
 from bookings.utils.dates import BOOKING_DATE_FIELDS, booking_date_in, today_ist
 from rest_framework.exceptions import ValidationError
@@ -277,8 +277,10 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
             "cities": [{"city": c, "state": st, "count": n} for (c, st), n in sorted(cities.items())],
         })
 
-    @action(detail=False, methods=['get'])
+    @action(detail=False, methods=['get'], permission_classes=[IsAdminRole])
     def export(self, request):
+        # Admin only (the sheet carries full mobile numbers): the request is
+        # passed so the serializer shows the Admin full numbers.
         # get_queryset() already carries everything the serializer needs
         # (see the select_related/prefetch_related above).
         queryset = self.get_queryset()
@@ -287,7 +289,8 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
         generate_booking_excel_and_email(
             queryset, # Safety cap
             user_email, 
-            self.get_serializer_class()
+            self.get_serializer_class(),
+            context=self.get_serializer_context(),
         )
         
         return Response({"message": "Check your email in a few minutes!"})

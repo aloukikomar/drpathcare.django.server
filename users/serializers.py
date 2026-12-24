@@ -1,7 +1,14 @@
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 from .models import Patient, Address,Role,User,Location,OldData
-from .utils import mask_mobile, should_mask_mobile_for
+from .utils import (
+    can_see_full_mobiles,
+    guard_mobile_write,
+    mask_for,
+    mask_mobile,
+    mutable_copy,
+    should_mask_mobile_for,
+)
 from .permissions import is_admin_user
 # from django.contrib.auth import get_user_model
 
@@ -36,7 +43,33 @@ class PatientSerializer(serializers.ModelSerializer):
             last = obj.user.last_name or ""
             return f"{first} {last} | {self._mobile(obj)}".strip()
         return ""
-    
+
+    def _is_crm_route(self):
+        request = self.context.get("request")
+        return bool(request and str(getattr(request, "path", "")).startswith("/api/crm/"))
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if "alt_mobile" in data:
+            # Full for Admins and the patient's own customer (/client/patients/).
+            data["alt_mobile"] = mask_for(self.context.get("request"), data["alt_mobile"], owner=instance.user_id)
+        return data
+
+    def to_internal_value(self, data):
+        # CRM route, editing: only an Admin may change alt_mobile; a masked or
+        # unchanged echo is dropped. Customers keep editing their own on
+        # /api/client/patients/.
+        if self.instance is not None and self._is_crm_route() and hasattr(data, "get") and "alt_mobile" in data:
+            request = self.context.get("request")
+            data = mutable_copy(data)
+            guard_mobile_write(
+                data, "alt_mobile", self.instance.alt_mobile,
+                can_see_full_mobiles(getattr(request, "user", None)),
+                "Only an Admin can change a mobile number.",
+                restore=not self.partial,
+            )
+        return super().to_internal_value(data)
+
     class Meta:
         model = Patient
         fields = "__all__"
@@ -165,6 +198,21 @@ class UserSerializer(serializers.ModelSerializer):
             data.pop("mpin", None)
         return data
 
+    def to_internal_value(self, data):
+        # Editing: a masked or unchanged mobile echo is dropped for everyone;
+        # any other value needs an Admin (own profile included). Creating
+        # (customer forms) keeps mobile required and editable.
+        if self.instance is not None and hasattr(data, "get") and "mobile" in data:
+            request = self.context.get("request")
+            allowed = request is None or can_see_full_mobiles(self._requester())
+            data = mutable_copy(data)
+            guard_mobile_write(
+                data, "mobile", self.instance.mobile, allowed,
+                "Only an Admin can change a mobile number.",
+                restore=not self.partial,
+            )
+        return super().to_internal_value(data)
+
     def validate(self, attrs):
         attrs = super().validate(attrs)
         requester = self._requester()
@@ -197,14 +245,6 @@ class UserSerializer(serializers.ModelSerializer):
                 continue
             raise PermissionDenied({field: [f"Only an Admin can change {field}."]})
         return attrs
-
-    def update(self, instance, validated_data):
-        # A Phlebo must not be able to change another user's mobile number —
-        # they only ever see the masked value, so any "edit" would just be
-        # them overwriting it with garbage (or a guessed real number).
-        if should_mask_mobile_for(self.context.get("request"), instance):
-            validated_data.pop("mobile", None)
-        return super().update(instance, validated_data)
 
 
 class SendOTPSerializer(serializers.Serializer):
@@ -270,7 +310,48 @@ class VerifyMPINSerializer(serializers.Serializer):
         return value
 
 
+# Phone columns inside OldData.data (users.constants.OLD_DATA_ALLOWED_COLUMNS).
+OLD_DATA_PHONE_KEYS = ("mob no", "alt mob no", "whatsapp no")
+OLD_DATA_MOBILE_MESSAGE = "Only an Admin can change a mobile number."
+
+
 class OldDataSerializer(serializers.ModelSerializer):
     class Meta:
         model = OldData
         fields = "__all__"
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get("request")
+        data["mobile"] = mask_for(request, data.get("mobile"))
+        if isinstance(data.get("data"), dict):
+            row = dict(data["data"])  # a copy: never touch the instance's dict
+            for key in OLD_DATA_PHONE_KEYS:
+                if row.get(key):
+                    row[key] = mask_for(request, row[key])
+            data["data"] = row
+        return data
+
+    def to_internal_value(self, data):
+        # Editing: masked / unchanged phone values are kept as stored; any
+        # other change needs an Admin.
+        if self.instance is not None and hasattr(data, "get"):
+            request = self.context.get("request")
+            allowed = can_see_full_mobiles(getattr(request, "user", None))
+            data = mutable_copy(data)
+            guard_mobile_write(
+                data, "mobile", self.instance.mobile, allowed, OLD_DATA_MOBILE_MESSAGE,
+                restore=not self.partial,
+            )
+            row = data.get("data")
+            if isinstance(row, dict):
+                current = self.instance.data if isinstance(self.instance.data, dict) else {}
+                row = dict(row)
+                for key in OLD_DATA_PHONE_KEYS:
+                    if key not in row:
+                        continue
+                    guard_mobile_write(row, key, current.get(key), allowed, OLD_DATA_MOBILE_MESSAGE)
+                    if key not in row and key in current:
+                        row[key] = current[key]  # echo dropped: keep the stored value
+                data["data"] = row
+        return super().to_internal_value(data)
