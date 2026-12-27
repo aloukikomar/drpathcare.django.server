@@ -1,5 +1,6 @@
 from rest_framework import viewsets, permissions,status
 from rest_framework.decorators import action
+from rest_framework.exceptions import MethodNotAllowed
 from rest_framework.response import Response
 from users.models import Address,Location
 from users.serializers import AddressSerializer,LocationSerializer
@@ -8,10 +9,11 @@ from users.permissions import IsStaffOnCRMRoute, IsStaffOrReadOnly
 import csv
 from io import TextIOWrapper
 from rest_framework import filters 
+from users.permissions import is_admin_user
 
 class AddressViewSet(viewsets.ModelViewSet):
     # serializer reads location.* and user.* on every row
-    queryset = Address.objects.select_related("user__role", "location")
+    queryset = Address.objects.select_related("user__role", "location", "geo_captured_by__role")
     serializer_class = AddressSerializer
     # /api/crm/addresses/ = staff only; /api/client/addresses/ = any login
     # (scoped to the caller's own addresses in get_queryset).
@@ -51,10 +53,40 @@ class AddressViewSet(viewsets.ModelViewSet):
         return {"user": self.request.user}
 
     def perform_create(self, serializer):
-        serializer.save(**self._client_owner())
+        extra = self._client_owner()
+        if self.request.path.startswith("/api/crm/"):
+            # Staff route (CRM / app): remember who created it, so they can pin
+            # it before its first booking (PLAN_geo_location.md 3.2).
+            extra["created_by"] = self.request.user
+        serializer.save(**extra)
 
     def perform_update(self, serializer):
         serializer.save(**self._client_owner())
+
+    # ------------------------------
+    # Geo pin (PLAN_geo_location.md 3.2)
+    #   POST   .../geo/  set / replace (customer own, stack staff, Admin)
+    #   DELETE .../geo/  clear: Admin on /api/crm/ only; others 403; the
+    #                    client route has no DELETE (405).
+    # ------------------------------
+    @action(detail=True, methods=["post", "delete"], url_path="geo")
+    def geo(self, request, pk=None):
+        from users.apis.geo import MSG_NOT_ALLOWED_CLEAR, handle_geo_clear, handle_geo_write, not_allowed
+        is_crm = request.path.startswith("/api/crm/")
+        if request.method == "DELETE":
+            if not is_crm:
+                raise MethodNotAllowed("DELETE")
+            # Checked before the lookup: every non-Admin gets 403.
+            if not is_admin_user(request.user):
+                return not_allowed(MSG_NOT_ALLOWED_CLEAR)
+            return handle_geo_clear(request, self.get_object())
+        return handle_geo_write(request, self.get_object(), client_route=not is_crm)
+
+    def get_throttles(self):
+        if self.action == "geo":
+            from users.apis.geo import WRITE_THROTTLES
+            return [t() for t in WRITE_THROTTLES]
+        return super().get_throttles()
 
     
 

@@ -232,6 +232,14 @@ if os.getenv("MCP_DB_PASSWORD"):
 # Public URL of the Claude connector (OAuth issuer + MCP endpoint), e.g. https://mcp.drpathcare.com
 CLAUDE_CONNECTOR_PUBLIC_URL = os.getenv("CLAUDE_CONNECTOR_PUBLIC_URL", "http://127.0.0.1:8020")
 
+# Google Maps (PLAN_geo_location.md 3.6). Env vars only, never in a repo; each
+# feature switches itself off when its key is unset.
+# - SERVER key: Geocoding + Places (New), used only by users/services/google_maps.py.
+# - BROWSER key + MAP ID: handed to the CRM / website pickers by GET /api/geo/config/.
+GOOGLE_MAPS_SERVER_KEY = (os.getenv("GOOGLE_MAPS_SERVER_KEY") or "").strip() or None
+GOOGLE_MAPS_BROWSER_KEY = (os.getenv("GOOGLE_MAPS_BROWSER_KEY") or "").strip() or None
+GOOGLE_MAPS_MAP_ID = (os.getenv("GOOGLE_MAPS_MAP_ID") or "").strip() or None
+
 
 # Password validation
 # https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators
@@ -313,6 +321,14 @@ REST_FRAMEWORK = {
         "otp_send": "3/hour",
         "otp_verify": "10/hour",
         "mpin_verify": "10/hour",
+        # Geo pins (users/apis/geo.py). Search scopes are counted per endpoint
+        # (search / autocomplete / place / reverse each have their own counter).
+        "geo_write": "30/min",
+        "geo_parse": "30/min",
+        "geo_search": "20/min",
+        "geo_search_day": "300/day",
+        "geo_search_client": "10/min",
+        "geo_search_client_day": "50/day",
     },
 }
 

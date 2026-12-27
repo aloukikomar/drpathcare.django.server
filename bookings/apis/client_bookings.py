@@ -22,7 +22,7 @@ class ClientBookingViewSet(viewsets.ModelViewSet):
     # Admin-deactivated bookings (and removed documents) don't exist for the
     # customer: list skips them, retrieve / PATCH give 404.
     queryset = Booking.objects.active().select_related(
-        "address", "coupon"
+        "address__location", "coupon"
     ).prefetch_related(
         "items", "payments",
         Prefetch("documents", queryset=BookingDocument.objects.filter(is_active=True)),

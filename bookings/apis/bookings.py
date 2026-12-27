@@ -73,7 +73,10 @@ def apply_update_follow_up(booking, raw_value, remarks):
 
 
 class BookingViewSet(viewsets.ModelViewSet):
-    queryset = Booking.objects.all().select_related("user", "address", "coupon", "deactivated_by").prefetch_related("items")
+    # address__location / geo_captured_by: the nested address and its geo pin.
+    queryset = Booking.objects.all().select_related(
+        "user", "address__location", "address__geo_captured_by__role", "coupon", "deactivated_by",
+    ).prefetch_related("items")
     serializer_class = BookingSerializer
     permission_classes = [IsAuthenticated]
     pagination_class = StandardResultsSetPagination

@@ -113,6 +113,11 @@ class BookingFastListViewSet(viewsets.ReadOnlyModelViewSet):
             raise ValidationError({"date_field": "Use all, follow_up, created or scheduled."})
 
         assigned_ids = user.get_assigned_users
+        if assigned_ids is not None and user.role_id:
+            # Same own + team set as the geo "stack" (PLAN_geo_location.md
+            # 3.2): reuse it for geo_can_edit instead of walking the tree again.
+            from users.services.geo import seed_stack
+            seed_stack(self.request, assigned_ids)
 
         # ----------------------------------
         # Standard filters

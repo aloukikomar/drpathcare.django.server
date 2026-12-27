@@ -87,6 +87,43 @@ def _display_name(user):
     return name or user.email or mask_mobile(user.mobile) or f"User {user.pk}"
 
 
+class BookingGeoFieldsMixin(serializers.Serializer):
+    """
+    Geo pin fields on a booking (PLAN_geo_location.md 3.1 / 3.5):
+    geo_can_edit + geo_edit_reason (booking route rule, from the prefetched
+    assigned_users: no extra query), directions_url + directions_kind.
+    """
+    geo_can_edit = serializers.SerializerMethodField()
+    geo_edit_reason = serializers.SerializerMethodField()
+    directions_url = serializers.SerializerMethodField()
+    directions_kind = serializers.SerializerMethodField()
+
+    def _geo_perm(self, obj):
+        cache = self.__dict__.setdefault("_booking_geo_perm", {})
+        if obj.pk not in cache:
+            from users.services.geo import booking_permission
+            request = self.context.get("request")
+            cache[obj.pk] = booking_permission(getattr(request, "user", None), obj, request)
+        return cache[obj.pk]
+
+    def get_geo_can_edit(self, obj):
+        return self._geo_perm(obj)[0]
+
+    def get_geo_edit_reason(self, obj):
+        allowed, reason = self._geo_perm(obj)
+        return None if allowed else reason
+
+    def _directions(self, obj):
+        from users.services.geo import directions
+        return directions(obj.address if obj.address_id else None)
+
+    def get_directions_url(self, obj):
+        return self._directions(obj)[0]
+
+    def get_directions_kind(self, obj):
+        return self._directions(obj)[1]
+
+
 class SoftDeleteFieldsMixin(serializers.Serializer):
     """Admin soft delete info (read only): is_active, deactivated_at/_by/_by_name, deactivation_reason."""
     deactivated_by_name = serializers.SerializerMethodField()
@@ -97,7 +134,7 @@ class SoftDeleteFieldsMixin(serializers.Serializer):
         return _display_name(obj.deactivated_by)
 
 
-class BookingFastListSerializer(SoftDeleteFieldsMixin, serializers.ModelSerializer):
+class BookingFastListSerializer(BookingGeoFieldsMixin, SoftDeleteFieldsMixin, serializers.ModelSerializer):
     user_str = serializers.SerializerMethodField()
     payment_count = serializers.IntegerField(read_only=True)
     document_count = serializers.IntegerField(read_only=True)
@@ -110,6 +147,8 @@ class BookingFastListSerializer(SoftDeleteFieldsMixin, serializers.ModelSerializ
     # Annotated on the queryset (Count("items", distinct=True)) alongside
     # payment_count/document_count, not computed per-row.
     total_tests = serializers.IntegerField(read_only=True)
+    # Address pin, without captured_by (the list never loads that user).
+    geo = serializers.SerializerMethodField()
 
     class Meta:
         model = Booking
@@ -134,8 +173,17 @@ class BookingFastListSerializer(SoftDeleteFieldsMixin, serializers.ModelSerializ
             "view_stack",
             "team",
             "total_tests",   
+            "geo",
+            "geo_can_edit",
+            "geo_edit_reason",
+            "directions_url",
+            "directions_kind",
             *SOFT_DELETE_FIELDS,
         ]
+
+    def get_geo(self, obj):
+        from users.services.geo import geo_payload
+        return geo_payload(obj.address if obj.address_id else None, include_captured_by=False)
 
     def get_view_stack(self,obj):
         return [i.full_name + " - " + i.role.name  for i in obj.assigned_users.all()]
@@ -312,7 +360,7 @@ class ClientBookingSerializer(serializers.ModelSerializer):
 # -------------------------
 # Booking Serializer
 # -------------------------
-class BookingSerializer(SoftDeleteFieldsMixin, serializers.ModelSerializer):
+class BookingSerializer(BookingGeoFieldsMixin, SoftDeleteFieldsMixin, serializers.ModelSerializer):
     user_detail = UserSerializer(source="user", read_only=True)
     coupon_detail = CouponSerializer(source="coupon",read_only=True)
     user_email = serializers.CharField(source="user.email", read_only=True)
@@ -339,6 +387,7 @@ class BookingSerializer(SoftDeleteFieldsMixin, serializers.ModelSerializer):
             "items", "create_items", "actions","payment_count",
             "document_count","view_stack","team",
             "created_at", "updated_at", "user_detail",
+            "geo_can_edit", "geo_edit_reason", "directions_url", "directions_kind",
             *SOFT_DELETE_FIELDS,
         ]
         read_only_fields = [
@@ -364,6 +413,15 @@ class BookingSerializer(SoftDeleteFieldsMixin, serializers.ModelSerializer):
 
     def get_view_stack(self,obj):
         return [i.full_name + " - " + i.role.name  for i in obj.assigned_users.all()]
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        # The nested address takes the booking's rule (booking route, 3.2).
+        detail = data.get("address_detail")
+        if isinstance(detail, dict):
+            detail["geo_can_edit"] = data.get("geo_can_edit")
+            detail["geo_edit_reason"] = data.get("geo_edit_reason")
+        return data
 
     def get_team(self, obj):
         # Only for single-booking responses (booking detail page): lists using

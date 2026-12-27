@@ -255,6 +255,18 @@ class VerifyOTPSerializer(serializers.Serializer):
     otp = serializers.CharField(max_length=6)
 
 
+class AddressListSerializer(serializers.ListSerializer):
+    """Address lists: geo_can_edit for the whole page in one query."""
+
+    def to_representation(self, data):
+        from django.db.models.manager import BaseManager
+        from users.services.geo import prefetch_address_permissions
+        items = data.all() if isinstance(data, BaseManager) else data
+        items = list(items)
+        prefetch_address_permissions(self.context.get("request"), items)
+        return [self.child.to_representation(item) for item in items]
+
+
 class AddressSerializer(serializers.ModelSerializer):
     pincode = serializers.CharField(source="location.pincode", read_only=True)
     city = serializers.CharField(source="location.city", read_only=True)
@@ -295,9 +307,70 @@ class AddressSerializer(serializers.ModelSerializer):
             return f"{first} {last} | {self._mobile(obj)}".strip()
         return ""
 
+    # Geo pin (PLAN_geo_location.md 3.1). Read-only here: pins are written
+    # only through POST .../geo/ (users.services.geo.save_address_geo).
+    geo = serializers.SerializerMethodField()
+    geo_can_edit = serializers.SerializerMethodField()
+    geo_edit_reason = serializers.SerializerMethodField()
+    # Admin-only "Remove location" (DELETE /api/crm/addresses/{id}/geo/).
+    geo_can_clear = serializers.SerializerMethodField()
+
+    def _is_nested(self):
+        # Inside a booking serializer: the booking serializer fills in
+        # geo_can_edit / geo_edit_reason from the booking (no extra query).
+        parent = self.parent
+        return parent is not None and not isinstance(parent, serializers.ListSerializer)
+
+    def _geo_perm(self, obj):
+        cache = self.__dict__.setdefault("_geo_perm_cache", {})
+        if obj.pk not in cache:
+            from users.services import geo as geo_service
+            request = self.context.get("request")
+            user = getattr(request, "user", None)
+            if self._is_nested() and not geo_service.is_client_path(request):
+                cache[obj.pk] = (None, None)
+            else:
+                cache[obj.pk] = geo_service.address_permission(user, obj, request)
+        return cache[obj.pk]
+
+    def get_geo(self, obj):
+        from users.services import geo as geo_service
+        return geo_service.geo_payload(obj, self.context.get("request"))
+
+    def get_geo_can_edit(self, obj):
+        return self._geo_perm(obj)[0]
+
+    def get_geo_edit_reason(self, obj):
+        allowed, reason = self._geo_perm(obj)
+        return None if allowed else reason
+
+    def get_geo_can_clear(self, obj):
+        from users.services.geo import can_clear_geo
+        return can_clear_geo(self.context.get("request"))
+
+    def update(self, instance, validated_data):
+        # Address text / pincode changed after a pin was saved: keep the pin,
+        # mark it "needs checking" (Q-1).
+        before = (instance.line1 or "", instance.line2 or "", instance.location_id)
+        instance = super().update(instance, validated_data)
+        after = (instance.line1 or "", instance.line2 or "", instance.location_id)
+        if before != after and instance.has_geo:
+            from users.services.geo import mark_address_geo_stale
+            request = self.context.get("request")
+            mark_address_geo_stale(instance, user=getattr(request, "user", None))
+        return instance
+
     class Meta:
         model = Address
-        fields = "__all__"
+        # Every column except the geo ones (set only by users.services.geo, and
+        # read through `geo`): the generic POST / PATCH can't see or write them.
+        exclude = [
+            "latitude", "longitude", "geo_accuracy_m", "geo_source",
+            "geo_captured_by", "geo_captured_at", "geo_stale",
+            # Set by AddressViewSet.perform_create on staff routes; never shown.
+            "created_by",
+        ]
+        list_serializer_class = AddressListSerializer
 
 
 class VerifyMPINSerializer(serializers.Serializer):

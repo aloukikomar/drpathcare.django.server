@@ -2,6 +2,16 @@
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 from rest_framework_simplejwt.views import TokenRefreshView
+from users.apis.geo import (
+    BookingGeoView,
+    GeoAutocompleteView,
+    GeoCenterView,
+    GeoConfigView,
+    GeoParseView,
+    GeoPlaceView,
+    GeoReverseView,
+    GeoSearchView,
+)
 from users.apis import (
     UserViewSet,
     RoleViewSet,
@@ -35,7 +45,27 @@ client_router.register(r"patients", PatientViewSet, basename="client-patient")
 client_router.register(r"addresses", AddressViewSet, basename="client-address")
 client_router.register(r"location", LocationViewSet, basename="location")
 
+# Geo helpers, mounted twice: crm/geo/... (staff) and client/geo/... (any login).
+def _geo_helper_urls(prefix, client):
+    name = "client" if client else "crm"
+    return [
+        path(f"{prefix}geo/parse/", GeoParseView.as_view(client=client), name=f"{name}-geo-parse"),
+        path(f"{prefix}geo/search/", GeoSearchView.as_view(client=client), name=f"{name}-geo-search"),
+        path(f"{prefix}geo/autocomplete/", GeoAutocompleteView.as_view(client=client), name=f"{name}-geo-autocomplete"),
+        path(f"{prefix}geo/place/", GeoPlaceView.as_view(client=client), name=f"{name}-geo-place"),
+        path(f"{prefix}geo/reverse/", GeoReverseView.as_view(client=client), name=f"{name}-geo-reverse"),
+        path(f"{prefix}geo/center/", GeoCenterView.as_view(client=client), name=f"{name}-geo-center"),
+    ]
+
+
 urlpatterns = [
+    # Geo (PLAN_geo_location.md 3.2 - 3.6). Before the routers so crm/bookings/
+    # never reaches the CRM router.
+    path("geo/config/", GeoConfigView.as_view(), name="geo-config"),
+    path("crm/bookings/<uuid:pk>/geo/", BookingGeoView.as_view(), name="crm-booking-geo"),
+    *_geo_helper_urls("crm/", client=False),
+    *_geo_helper_urls("client/", client=True),
+
     # CRM endpoints
     path("crm/", include(crm_router.urls)),
 
