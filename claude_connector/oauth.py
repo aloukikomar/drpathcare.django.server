@@ -205,7 +205,10 @@ class DrPathCareOAuthProvider:
         def exchange():
             with transaction.atomic():
                 row = (
-                    McpToken.objects.select_for_update()
+                    # of=("self",): lock only the token row. Locking all joined rows fails,
+                    # because user.role is a nullable FK -> LEFT JOIN ("FOR UPDATE cannot be
+                    # applied to the nullable side of an outer join").
+                    McpToken.objects.select_for_update(of=("self",))
                     .select_related("user__role")
                     .filter(refresh_hash=token_hash(refresh_token.token), revoked_at__isnull=True)
                     .first()
