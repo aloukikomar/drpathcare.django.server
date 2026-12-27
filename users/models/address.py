@@ -39,6 +39,9 @@ class Address(models.Model):
     geo_captured_at = models.DateTimeField(null=True, blank=True)
     # Address text / pincode changed after the pin was saved (Q-1).
     geo_stale = models.BooleanField(default=False, db_default=False)
+    # Google place ID of a search pin (source address_search), kept so the
+    # pin can be re-derived (Q5); "" for every other source. Never serialized.
+    geo_place_id = models.CharField(max_length=255, blank=True, default="", db_default="")
     # Staff member who created the address on a CRM / app route (null for
     # customer-created and older addresses). Lets the creator pin it before
     # its first booking (users.services.geo). Never serialized.

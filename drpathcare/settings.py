@@ -321,14 +321,15 @@ REST_FRAMEWORK = {
         "otp_send": "3/hour",
         "otp_verify": "10/hour",
         "mpin_verify": "10/hour",
-        # Geo pins (users/apis/geo.py). Search scopes are counted per endpoint
-        # (search / autocomplete / place / reverse each have their own counter).
+        # Geo pins (users/apis/geo.py). The search scopes are one bucket per
+        # user shared by search / autocomplete / place / reverse / center
+        # (PLAN_geo_address_autocomplete.md 2.4: typing a society name).
         "geo_write": "30/min",
         "geo_parse": "30/min",
-        "geo_search": "20/min",
-        "geo_search_day": "300/day",
-        "geo_search_client": "10/min",
-        "geo_search_client_day": "50/day",
+        "geo_search": "60/min",
+        "geo_search_day": "600/day",
+        "geo_search_client": "40/min",
+        "geo_search_client_day": "150/day",
     },
 }
 

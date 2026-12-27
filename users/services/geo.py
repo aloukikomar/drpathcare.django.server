@@ -396,6 +396,7 @@ def _existing_info(address, request=None) -> dict:
 def save_address_geo(
     address: Address, *, user, lat: Decimal, lng: Decimal, source: str,
     accuracy_m: Optional[int] = None, booking=None, replace: bool = False, request=None,
+    place_id: str = "",
 ) -> tuple[Address, AddressGeoEvent]:
     """
     Set or replace the pin in one transaction (row-locked). Raises GeoError
@@ -424,9 +425,11 @@ def save_address_geo(
         locked.geo_captured_by = user
         locked.geo_captured_at = timezone.now()
         locked.geo_stale = False
+        # Q5: kept only for a verified search pin; "" for every other source.
+        locked.geo_place_id = (place_id or "")[:255] if source == "address_search" else ""
         locked.save(update_fields=[
             "latitude", "longitude", "geo_accuracy_m", "geo_source",
-            "geo_captured_by", "geo_captured_at", "geo_stale",
+            "geo_captured_by", "geo_captured_at", "geo_stale", "geo_place_id",
         ])
         event = AddressGeoEvent.objects.create(
             address=locked, booking=booking,
@@ -465,9 +468,10 @@ def clear_address_geo(address: Address, *, user, booking=None) -> tuple[Address,
         locked.geo_captured_by = None
         locked.geo_captured_at = None
         locked.geo_stale = False
+        locked.geo_place_id = ""
         locked.save(update_fields=[
             "latitude", "longitude", "geo_accuracy_m", "geo_source",
-            "geo_captured_by", "geo_captured_at", "geo_stale",
+            "geo_captured_by", "geo_captured_at", "geo_stale", "geo_place_id",
         ])
         if booking is not None:
             BookingActionTracker.objects.create(

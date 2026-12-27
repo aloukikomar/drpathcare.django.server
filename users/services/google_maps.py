@@ -28,11 +28,14 @@ logger = logging.getLogger("users.geo")
 GEOCODE_URL = "https://maps.googleapis.com/maps/api/geocode/json"
 AUTOCOMPLETE_URL = "https://places.googleapis.com/v1/places:autocomplete"
 PLACE_URL = "https://places.googleapis.com/v1/places/"
-PLACE_FIELD_MASK = "location,formattedAddress"
+# Place Details Essentials ONLY. Never add displayName or any Pro / Enterprise
+# field: the whole session would then bill at Enterprise + Atmosphere.
+PLACE_FIELD_MASK = "location,formattedAddress,addressComponents,types"
 
 TIMEOUT_S = 5
 CACHE_S = 24 * 3600
 MAX_RESULTS = 5
+PLACE_TYPES = {"establishment", "premise", "subpremise", "street_address"}
 # Geocoding result types too coarse to pin a home address on.
 TOO_BROAD_TYPES = {"country", "administrative_area_level_1"}
 
@@ -111,6 +114,16 @@ def remember_place(place_id: Optional[str], lat: float, lng: float):
         cache.set(_cache_key("pid", place_id), {"lat": lat, "lng": lng}, CACHE_S)
 
 
+def remembered_place(place_id: Optional[str]) -> Optional[dict]:
+    """The point this server served for `place_id` (search / place call), or None."""
+    if not place_id:
+        return None
+    hit = cache.get(_cache_key("pid", place_id))
+    if hit is None:
+        return None
+    return {"lat": hit["lat"], "lng": hit["lng"], "place_id": place_id}
+
+
 def geocode_search(query: str, bounds: Optional[dict] = None) -> list[dict]:
     """Up to 5 candidates {label, lat, lng, place_id}; India only, biased to `bounds`."""
     params = {"address": query, "components": "country:IN", "region": "in"}
@@ -150,17 +163,49 @@ def geocode_place_id(place_id: str) -> Optional[dict]:
     return item
 
 
-def reverse_geocode(lat: float, lng: float) -> Optional[str]:
-    """One formatted address near the point ("Near: ...")."""
+def _postal_code(results: list) -> Optional[str]:
+    for r in results or []:
+        for c in r.get("address_components") or []:
+            if "postal_code" in (c.get("types") or []):
+                return (c.get("long_name") or "").strip() or None
+    return None
+
+
+def reverse_lookup(lat: float, lng: float) -> dict:
+    """
+    One reverse geocode: {label, postal_code, components} (components of the
+    first result, Geocoding shape). Empty values when nothing is found.
+    """
     params = {"latlng": f"{_round6(lat):.6f},{_round6(lng):.6f}"}
-    ck = _cache_key("reverse", params)
+    ck = _cache_key("reverse2", params)
     hit = cache.get(ck)
     if hit is not None:
-        return hit.get("label")
+        return hit
     results = _geocode_call(params)
-    label = (results[0].get("formatted_address") if results else None) or None
-    cache.set(ck, {"label": label}, CACHE_S)
-    return label
+    out = {
+        "label": (results[0].get("formatted_address") if results else None) or None,
+        "postal_code": _postal_code(results),
+        "components": (results[0].get("address_components") or []) if results else [],
+    }
+    cache.set(ck, out, CACHE_S)
+    return out
+
+
+def reverse_geocode(lat: float, lng: float) -> Optional[str]:
+    """One formatted address near the point ("Near: ...")."""
+    return reverse_lookup(lat, lng)["label"]
+
+
+def reverse_postal_code(lat: float, lng: float) -> Optional[str]:
+    """Pincode at a point (result_type=postal_code), for places Google gives none for."""
+    params = {"latlng": f"{_round6(lat):.6f},{_round6(lng):.6f}", "result_type": "postal_code"}
+    ck = _cache_key("rpin", params)
+    hit = cache.get(ck)
+    if hit is not None:
+        return hit.get("pc")
+    pc = _postal_code(_geocode_call(params))
+    cache.set(ck, {"pc": pc}, CACHE_S)
+    return pc
 
 
 def area_bounds(text: str) -> Optional[dict]:
@@ -213,7 +258,7 @@ def _places_json(resp, endpoint: str) -> dict:
 
 
 def autocomplete(query: str, session: Optional[str], bounds: Optional[dict] = None) -> list[dict]:
-    """Suggestions [{label, place_id}] (India only, biased to `bounds`)."""
+    """Suggestions [{label, main_text, secondary_text, place_id, kind}] (India only)."""
     key = _require_key()
     payload = {"input": query, "includedRegionCodes": ["in"], "languageCode": "en"}
     if session:
@@ -238,7 +283,14 @@ def autocomplete(query: str, session: Optional[str], bounds: Optional[dict] = No
         p = s.get("placePrediction") or {}
         if not p.get("placeId"):
             continue
-        out.append({"label": ((p.get("text") or {}).get("text")) or "", "place_id": p["placeId"]})
+        fmt = p.get("structuredFormat") or {}
+        out.append({
+            "label": ((p.get("text") or {}).get("text")) or "",
+            "main_text": ((fmt.get("mainText") or {}).get("text")) or "",
+            "secondary_text": ((fmt.get("secondaryText") or {}).get("text")) or "",
+            "place_id": p["placeId"],
+            "kind": "place" if PLACE_TYPES & set(p.get("types") or []) else "area",
+        })
         if len(out) >= MAX_RESULTS:
             break
     cache.set(ck, out, CACHE_S)
@@ -246,8 +298,8 @@ def autocomplete(query: str, session: Optional[str], bounds: Optional[dict] = No
 
 
 def place_details(place_id: str, session: Optional[str]) -> Optional[dict]:
-    """Place Details (New), Essentials field mask only: {label, lat, lng, place_id}."""
-    ck = _cache_key("place", place_id)
+    """Place Details (New), Essentials only: {label, lat, lng, place_id, types, components}."""
+    ck = _cache_key("place2", place_id)
     hit = cache.get(ck)
     if hit is not None:
         return hit
@@ -269,6 +321,8 @@ def place_details(place_id: str, session: Optional[str]) -> Optional[dict]:
         "lat": _round6(loc["latitude"]),
         "lng": _round6(loc["longitude"]),
         "place_id": place_id,
+        "types": list(data.get("types") or []),
+        "components": list(data.get("addressComponents") or []),
     }
     remember_place(place_id, out["lat"], out["lng"])
     cache.set(ck, out, CACHE_S)

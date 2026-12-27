@@ -9,11 +9,12 @@ Writes (all through users.services.geo):
   DELETE /api/crm/addresses/{id}/geo/            clear, Admin only (client route: 405)
 Helpers (no write):
   POST /api/{crm|client}/geo/parse/              links / coordinates (no Google cost)
-  GET  /api/{crm|client}/geo/search/             Geocoding (server key)
-  GET  /api/{crm|client}/geo/autocomplete/       Places Autocomplete (New)
-  GET  /api/{crm|client}/geo/place/              Place Details (New), Essentials
-  GET  /api/{crm|client}/geo/reverse/            "Near: ..."
-  GET  /api/{crm|client}/geo/center/             where to centre the map
+  POST /api/{crm|client}/geo/search/             Geocoding (server key)
+  POST /api/{crm|client}/geo/autocomplete/       Places Autocomplete (New)
+  POST /api/{crm|client}/geo/place/              Place Details (New), Essentials
+  POST /api/{crm|client}/geo/reverse/            "Near: ..."
+  POST /api/{crm|client}/geo/center/             where to centre the map
+  (lookups take a JSON body, never query-string params: S8)
   GET  /api/geo/config/                          browser key + map id
 """
 from __future__ import annotations
@@ -33,7 +34,7 @@ from rest_framework.views import APIView
 from users.models import Address
 from users.permissions import IsStaffUser, is_staff_user
 from users.services import geo as geo_service
-from users.services import google_maps
+from users.services import geo_prefill, google_maps
 from users.services.geo import GeoError
 from users.services.geo_parse import GeoParseError, parse_location_text
 
@@ -46,6 +47,7 @@ MSG_UNAVAILABLE = (
 MSG_NOT_ALLOWED_CLEAR = "Only an Admin can remove a saved location."
 PLACE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,512}$")
 SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+PLACE_MATCH_M = 25  # a search pin sent back further than this from the place = dragged
 INDIA_CENTER = {"lat": 22.5, "lng": 79.0, "zoom": 5}
 
 
@@ -67,18 +69,12 @@ class GeoParseThrottle(_PerUser):
     scope = "geo_parse"
 
 
-class _PerUserPerEndpoint(_PerUser):
-    """Separate counters for search / autocomplete / place / reverse / center."""
-
-    def get_cache_key(self, request, view):
-        key = super().get_cache_key(request, view)
-        if key is None:
-            return None
-        return f"{key}_{getattr(view, 'geo_endpoint', 'x')}"
-
-
-class _ClientAware(_PerUserPerEndpoint):
-    """Staff rates on /api/crm/..., customer rates on /api/client/..."""
+class _ClientAware(_PerUser):
+    """
+    One bucket per user shared by search, autocomplete, place, reverse and
+    center (PLAN_geo_address_autocomplete.md 2.4). Staff rates on
+    /api/crm/..., customer rates on /api/client/...
+    """
 
     staff_scope = ""
     client_scope = ""
@@ -112,6 +108,18 @@ SEARCH_THROTTLES = DEFAULT_THROTTLES + [GeoSearchMinuteThrottle, GeoSearchDayThr
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+def param(request, name) -> str:
+    """
+    A lookup input from the JSON body (S8: never in the URL, so customer text,
+    coordinates and place IDs stay out of access logs). Missing / non-scalar -> "".
+    """
+    data = request.data if isinstance(request.data, dict) or hasattr(request.data, "getlist") else {}
+    value = data.get(name)
+    if value is None or isinstance(value, (dict, list, bool)):
+        return ""
+    return str(value)
+
+
 def _bool(value) -> bool:
     if isinstance(value, bool):
         return value
@@ -131,7 +139,7 @@ def not_allowed(reason):
 
 
 def _resolve_point(request, method, data, client_route):
-    """(lat, lng, source, accuracy_m, warnings) from the request body; raises GeoError."""
+    """(lat, lng, source, accuracy_m, warnings, place_id) from the request body; raises GeoError."""
     user = request.user
     allow_out = _bool(data.get("allow_outside_india"))
     accuracy, warnings = None, []
@@ -141,7 +149,7 @@ def _resolve_point(request, method, data, client_route):
         if method == "device":
             accuracy, warnings = geo_service.validate_accuracy(data.get("accuracy_m"))
         source = geo_service.decide_source(method, user, client_route)
-        return lat, lng, source, accuracy, warnings
+        return lat, lng, source, accuracy, warnings, ""
 
     if method in ("link", "coordinates"):
         text = data.get("link") or data.get("text") or ""
@@ -156,20 +164,31 @@ def _resolve_point(request, method, data, client_route):
             )
         lat, lng = geo_service.validate_point(parsed.lat, parsed.lng, allow_outside_india=allow_out)
         source = geo_service.decide_source(method, user, client_route, parsed_kind=parsed.kind)
-        return lat, lng, source, None, []
+        return lat, lng, source, None, [], ""
 
     if method == "search":
         place_id = str(data.get("place_id") or "").strip()
         if not PLACE_ID_RE.match(place_id):
             raise GeoError(400, "place_id_required", "Pick a search result first.")
+        # The point comes from the server: the place the server served (its
+        # remembered place_id -> point), else a Geocoding place_id lookup.
+        served = google_maps.remembered_place(place_id)
         try:
-            found = google_maps.geocode_place_id(place_id)
+            found = served or google_maps.geocode_place_id(place_id)
         except google_maps.GeoUnavailable:
             raise GeoError(503, "geo_search_unavailable", MSG_UNAVAILABLE)
         if not found:
             raise GeoError(400, "place_not_found", "We couldn't find that place. Search again.")
+        client_lat, client_lng = data.get("lat"), data.get("lng")
+        if client_lat not in (None, "") and client_lng not in (None, ""):
+            c_lat, c_lng = geo_service.validate_point(client_lat, client_lng, allow_outside_india=allow_out)
+            if geo_service.distance_m(c_lat, c_lng, found["lat"], found["lng"]) > PLACE_MATCH_M:
+                # The user moved the result: it's their pin now, the place_id is dropped.
+                return c_lat, c_lng, geo_service.decide_source("pin", user, client_route), None, [], ""
         lat, lng = geo_service.validate_point(found["lat"], found["lng"], allow_outside_india=allow_out)
-        return lat, lng, geo_service.decide_source(method, user, client_route), None, []
+        # Q5: the place ID is kept only for a place this server served.
+        keep_id = place_id if served else ""
+        return lat, lng, geo_service.decide_source(method, user, client_route), None, [], keep_id
 
     raise GeoError(400, "invalid_method", "method must be one of: device, pin, link, coordinates, search.")
 
@@ -188,10 +207,11 @@ def handle_geo_write(request, address, *, booking=None, client_route=False):
     try:
         if method not in geo_service.METHODS:
             raise GeoError(400, "invalid_method", "method must be one of: device, pin, link, coordinates, search.")
-        lat, lng, source, accuracy, warnings = _resolve_point(request, method, data, client_route)
+        lat, lng, source, accuracy, warnings, place_id = _resolve_point(request, method, data, client_route)
         saved, event = geo_service.save_address_geo(
             address, user=request.user, lat=lat, lng=lng, source=source,
             accuracy_m=accuracy, booking=booking, replace=_bool(data.get("replace")), request=request,
+            place_id=place_id,
         )
     except GeoError as exc:
         return Response(exc.payload(), status=exc.status)
@@ -204,9 +224,21 @@ def handle_geo_write(request, address, *, booking=None, client_route=False):
         "action": event.action,
         "geo": geo_service.geo_payload(saved, request),
         "warnings": warnings,
+        # D1: the pincode at the pin (null without a key / on failure), for
+        # the pin-vs-address-pincode mismatch warning.
+        "postal_code": _postal_code_at(saved.latitude, saved.longitude),
         "directions_url": url,
         "directions_kind": kind,
     })
+
+
+def _postal_code_at(lat, lng):
+    if lat is None or not google_maps.is_enabled():
+        return None
+    try:
+        return google_maps.reverse_lookup(float(lat), float(lng))["postal_code"]
+    except google_maps.GeoUnavailable:
+        return None
 
 
 def handle_geo_clear(request, address, *, booking=None):
@@ -222,6 +254,7 @@ def handle_geo_clear(request, address, *, booking=None):
         "action": "clear",
         "geo": None,
         "warnings": [],
+        "postal_code": None,
         "directions_url": url,
         "directions_kind": kind,
     })
@@ -274,7 +307,7 @@ class _GeoHelperView(APIView):
 
     def near_address(self, request):
         """The `near` address the caller may see, or None."""
-        raw = (request.query_params.get("near") or "").strip()
+        raw = (param(request, "near") or "").strip()
         if not raw.isdigit():
             return None
         qs = Address.objects.select_related("location")
@@ -297,7 +330,7 @@ class _GeoHelperView(APIView):
 
     @staticmethod
     def session(request):
-        s = (request.query_params.get("session") or "").strip()
+        s = (param(request, "session") or "").strip()
         if s and not SESSION_RE.match(s):
             raise GeoError(400, "invalid_session", "Invalid session token.")
         return s or None
@@ -321,13 +354,13 @@ class GeoParseView(_GeoHelperView):
 
 
 class GeoSearchView(_GeoHelperView):
-    """GET ?q=&near=<address_id> -> {results: [{label, lat, lng, place_id}]} (max 5)"""
+    """POST {q, near?} -> {results: [{label, lat, lng, place_id}]} (max 5)"""
 
     throttle_classes = SEARCH_THROTTLES
     geo_endpoint = "search"
 
-    def get(self, request):
-        q = (request.query_params.get("q") or "").strip()
+    def post(self, request):
+        q = (param(request, "q") or "").strip()
         if len(q) < 3:
             return error(400, "query_too_short", "Type at least 3 characters.")
         if not google_maps.is_enabled():
@@ -336,62 +369,93 @@ class GeoSearchView(_GeoHelperView):
 
 
 class GeoAutocompleteView(_GeoHelperView):
-    """GET ?q=&session=&near= -> {results: [{label, place_id}]} (max 5; <4 chars -> [])"""
+    """POST {q, session?, near?} -> {results: [{label, main_text, secondary_text, place_id, kind}]} (max 5; <3 chars -> [])"""
 
     throttle_classes = SEARCH_THROTTLES
     geo_endpoint = "autocomplete"
 
-    def get(self, request):
-        q = (request.query_params.get("q") or "").strip()
+    def post(self, request):
+        q = (param(request, "q") or "").strip()
         session = self.session(request)
         if not google_maps.is_enabled():
             return unavailable()
-        if len(q) < 4:
+        if len(q) < 3:
             return Response({"results": []})
         return Response({"results": google_maps.autocomplete(q[:200], session, self.bounds_for(request))})
 
 
 class GeoPlaceView(_GeoHelperView):
-    """GET ?place_id=&session= -> {label, lat, lng, place_id}"""
+    """POST {place_id, session?, main_text?} -> {label, lat, lng, place_id, kind, approximate, prefill}"""
 
     throttle_classes = SEARCH_THROTTLES
     geo_endpoint = "place"
 
-    def get(self, request):
-        place_id = (request.query_params.get("place_id") or "").strip()
+    def post(self, request):
+        place_id = (param(request, "place_id") or "").strip()
         if not PLACE_ID_RE.match(place_id):
             return error(400, "place_id_required", "Pick a suggestion first.")
         session = self.session(request)
+        main_text = (param(request, "main_text") or "").strip()[:geo_prefill.MAX_MAIN_TEXT]
         if not google_maps.is_enabled():
             return unavailable()
         found = google_maps.place_details(place_id, session)
         if not found:
             return error(404, "place_not_found", "We couldn't find that place. Search again.")
-        return Response(found)
+        label = found["label"]
+        if main_text and main_text.lower() not in label.lower():
+            label = f"{main_text}, {label}" if label else main_text
+
+        def reverse_pincode():
+            try:
+                return google_maps.reverse_postal_code(found["lat"], found["lng"])
+            except google_maps.GeoUnavailable:
+                return None
+
+        kind = geo_prefill.place_kind(found.get("types"))
+        return Response({
+            "label": label,
+            "lat": found["lat"],
+            "lng": found["lng"],
+            "place_id": found["place_id"],
+            "kind": kind,
+            "approximate": kind == "area",
+            "prefill": geo_prefill.build_prefill(main_text, found.get("components") or [], reverse_pincode=reverse_pincode),
+        })
 
 
 class GeoReverseView(_GeoHelperView):
-    """GET ?lat=&lng= -> {label: "..." | null}"""
+    """
+    POST {lat, lng, near?} -> {label, postal_code[, prefill]}
+    prefill (line1 always "") only without `near`: the link / coordinates /
+    current-location path.
+    """
 
     throttle_classes = SEARCH_THROTTLES
     geo_endpoint = "reverse"
 
-    def get(self, request):
+    def post(self, request):
         lat, lng = geo_service.validate_point(
-            request.query_params.get("lat"), request.query_params.get("lng"), allow_outside_india=True,
+            param(request, "lat"), param(request, "lng"), allow_outside_india=True,
         )
         if not google_maps.is_enabled():
             return unavailable()
-        return Response({"label": google_maps.reverse_geocode(float(lat), float(lng))})
+        found = google_maps.reverse_lookup(float(lat), float(lng))
+        out = {"label": found["label"], "postal_code": found["postal_code"]}
+        if not (param(request, "near") or "").strip():
+            comps = list(found["components"] or [])
+            if found["postal_code"] and not geo_prefill.component(comps, "postal_code"):
+                comps.append({"long_name": found["postal_code"], "types": ["postal_code"]})
+            out["prefill"] = geo_prefill.build_prefill("", comps, with_line1=False)
+        return Response(out)
 
 
 class GeoCenterView(_GeoHelperView):
-    """GET ?near=<address_id> -> {lat, lng, zoom, kind: pin|area|country}. Never 503."""
+    """POST {near?} -> {lat, lng, zoom, kind: pin|area|country}. Never 503."""
 
     throttle_classes = SEARCH_THROTTLES
     geo_endpoint = "center"
 
-    def get(self, request):
+    def post(self, request):
         address = self.near_address(request)
         if address is not None and address.has_geo:
             return Response({"lat": float(address.latitude), "lng": float(address.longitude), "zoom": 17, "kind": "pin"})

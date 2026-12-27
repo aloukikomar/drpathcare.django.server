@@ -315,6 +315,15 @@ class AddressSerializer(serializers.ModelSerializer):
     # Admin-only "Remove location" (DELETE /api/crm/addresses/{id}/geo/).
     geo_can_clear = serializers.SerializerMethodField()
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        request = self.context.get("request")
+        if request is not None and request.path.startswith("/api/client/"):
+            # Client route: the owner is always the token user
+            # (AddressViewSet._client_owner). A submitted user_id is ignored,
+            # never validated, so nothing reveals whether an id exists.
+            self.fields.pop("user_id", None)
+
     def _is_nested(self):
         # Inside a booking serializer: the booking serializer fills in
         # geo_can_edit / geo_edit_reason from the booking (no extra query).
@@ -368,7 +377,7 @@ class AddressSerializer(serializers.ModelSerializer):
             "latitude", "longitude", "geo_accuracy_m", "geo_source",
             "geo_captured_by", "geo_captured_at", "geo_stale",
             # Set by AddressViewSet.perform_create on staff routes; never shown.
-            "created_by",
+            "created_by", "geo_place_id",
         ]
         list_serializer_class = AddressListSerializer
 

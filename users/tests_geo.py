@@ -322,6 +322,13 @@ class GeoAPIBase(_NoNetworkMixin, APITestCase):
         self.client.force_authenticate(user)
         return self.client
 
+    def lookup(self, user, url):
+        """POST a geo lookup: "path/?a=1&b=2" -> POST path/ with JSON {a, b} (S8: no inputs in URLs)."""
+        from urllib.parse import parse_qsl
+        path, _, qs = url.partition("?")
+        body = dict(parse_qsl(qs, keep_blank_values=True))
+        return self.as_user(user).post(path, body, format="json")
+
     def post_geo(self, user, url, **body):
         return self.as_user(user).post(url, body, format="json")
 
@@ -461,12 +468,13 @@ class WriteTests(GeoAPIBase):
         g = {"status": "OK", "results": [{"formatted_address": "Somewhere", "place_id": "ChIJplace0001",
                                            "geometry": {"location": {"lat": 28.6, "lng": 77.2}}}]}
         with mock.patch("users.services.google_maps._get", return_value=resp(200, json_data=g)) as get:
-            r = self.post_geo(self.agent, self.booking_url(self.b1), method="search", place_id="ChIJplace0001",
-                              lat="10.0", lng="70.0")
+            r = self.post_geo(self.agent, self.booking_url(self.b1), method="search", place_id="ChIJplace0001")
         self.assertEqual(r.status_code, 200, r.data)
         self.assertEqual(r.data["geo"]["source"], "address_search")
-        self.assertEqual((r.data["geo"]["lat"], r.data["geo"]["lng"]), (28.6, 77.2))  # client lat/lng ignored
-        self.assertEqual(get.call_args.kwargs["params"]["place_id"], "ChIJplace0001")
+        self.assertEqual((r.data["geo"]["lat"], r.data["geo"]["lng"]), (28.6, 77.2))
+        self.assertEqual(get.call_args_list[0].kwargs["params"]["place_id"], "ChIJplace0001")
+        self.addr.refresh_from_db()
+        self.assertEqual(self.addr.geo_place_id, "")  # not served by a search / place call: not kept
 
     def test_search_method_without_key_503(self):
         r = self.post_geo(self.agent, self.booking_url(self.b1), method="search", place_id="ChIJplace0001")
@@ -793,10 +801,10 @@ class HelperEndpointTests(GeoAPIBase):
         for path in ("search/?q=green+park", "autocomplete/?q=green+park", "place/?place_id=ChIJplace0001",
                      "reverse/?lat=28.6&lng=77.2"):
             for prefix, user in (("crm", self.agent), ("client", self.customer)):
-                r = self.as_user(user).get(f"/api/{prefix}/geo/{path}")
+                r = self.lookup(user, f"/api/{prefix}/geo/{path}")
                 self.assertEqual((r.status_code, r.data["code"]), (503, "geo_search_unavailable"), path)
                 self.assertIn("paste a link", r.data["detail"])
-        r = self.as_user(self.agent).get(f"/api/crm/geo/center/?near={self.addr.pk}")
+        r = self.lookup(self.agent, f"/api/crm/geo/center/?near={self.addr.pk}")
         self.assertEqual((r.status_code, r.data["kind"]), (200, "country"))
 
     @override_settings(**KEYS)
@@ -808,7 +816,7 @@ class HelperEndpointTests(GeoAPIBase):
             {"formatted_address": f"Place {i}", "place_id": f"ChIJplace000{i}",
              "geometry": {"location": {"lat": 28.6 + i / 100, "lng": 77.2}}} for i in range(7)]}
         with mock.patch("users.services.google_maps._get", side_effect=[resp(200, json_data=area), resp(200, json_data=ok)]) as get:
-            r = self.as_user(self.agent).get(f"/api/crm/geo/search/?q=green+park&near={self.addr.pk}")
+            r = self.lookup(self.agent, f"/api/crm/geo/search/?q=green+park&near={self.addr.pk}")
         self.assertEqual(r.status_code, 200)
         self.assertEqual(len(r.data["results"]), 5)
         self.assertEqual(r.data["results"][0], {"label": "Place 0", "lat": 28.6, "lng": 77.2, "place_id": "ChIJplace0000"})
@@ -818,29 +826,29 @@ class HelperEndpointTests(GeoAPIBase):
         self.assertEqual(params["key"], "srv-test-key")
         # cached: no second call
         with mock.patch("users.services.google_maps._get") as get:
-            r2 = self.as_user(self.agent).get(f"/api/crm/geo/search/?q=green+park&near={self.addr.pk}")
+            r2 = self.lookup(self.agent, f"/api/crm/geo/search/?q=green+park&near={self.addr.pk}")
         get.assert_not_called()
         self.assertEqual(r2.data, r.data)
         # zero results
         with mock.patch("users.services.google_maps._get", return_value=resp(200, json_data={"status": "ZERO_RESULTS"})):
-            r = self.as_user(self.customer).get("/api/client/geo/search/?q=nowhere+at+all")
+            r = self.lookup(self.customer, "/api/client/geo/search/?q=nowhere+at+all")
         self.assertEqual(r.data, {"results": []})
         # quota
         with mock.patch("users.services.google_maps._get", return_value=resp(200, json_data={"status": "OVER_QUERY_LIMIT"})):
-            r = self.as_user(self.customer).get("/api/client/geo/search/?q=quota+please")
+            r = self.lookup(self.customer, "/api/client/geo/search/?q=quota+please")
         self.assertEqual((r.status_code, r.data["code"]), (503, "geo_search_unavailable"))
         # network error
         with mock.patch("users.services.google_maps._get", side_effect=requests.ConnectionError()):
-            r = self.as_user(self.customer).get("/api/client/geo/search/?q=network+down")
+            r = self.lookup(self.customer, "/api/client/geo/search/?q=network+down")
         self.assertEqual(r.status_code, 503)
-        r = self.as_user(self.customer).get("/api/client/geo/search/?q=ab")
+        r = self.lookup(self.customer, "/api/client/geo/search/?q=ab")
         self.assertEqual((r.status_code, r.data["code"]), (400, "query_too_short"))
 
     @override_settings(**KEYS)
     def test_search_near_other_customers_address_ignored(self):
         ok = {"status": "OK", "results": []}
         with mock.patch("users.services.google_maps._get", return_value=resp(200, json_data=ok)) as get:
-            self.as_user(self.customer).get(f"/api/client/geo/search/?q=green+park&near={self.addr2.pk}")
+            self.lookup(self.customer, f"/api/client/geo/search/?q=green+park&near={self.addr2.pk}")
         self.assertEqual(get.call_count, 1)  # no area lookup for someone else's address
         self.assertNotIn("bounds", get.call_args.kwargs["params"])
 
@@ -848,53 +856,56 @@ class HelperEndpointTests(GeoAPIBase):
     def test_autocomplete(self):
         data = {"suggestions": [{"placePrediction": {"placeId": "ChIJplace0001", "text": {"text": "Green Park, Delhi"}}}]}
         with mock.patch("users.services.google_maps._post", return_value=resp(200, json_data=data)) as post:
-            r = self.as_user(self.customer).get("/api/client/geo/autocomplete/?q=green+pa&session=abc-123")
-        self.assertEqual(r.data, {"results": [{"label": "Green Park, Delhi", "place_id": "ChIJplace0001"}]})
+            r = self.lookup(self.customer, "/api/client/geo/autocomplete/?q=green+pa&session=abc-123")
+        self.assertEqual(r.data, {"results": [{"label": "Green Park, Delhi", "main_text": "", "secondary_text": "",
+                                               "place_id": "ChIJplace0001", "kind": "area"}]})
         payload = post.call_args.kwargs["payload"]
         self.assertEqual(payload["includedRegionCodes"], ["in"])
         self.assertEqual(payload["sessionToken"], "abc-123")
         self.assertEqual(post.call_args.kwargs["headers"]["X-Goog-Api-Key"], "srv-test-key")
         with mock.patch("users.services.google_maps._post") as post:
-            r = self.as_user(self.customer).get("/api/client/geo/autocomplete/?q=gre&session=abc")
+            r = self.lookup(self.customer, "/api/client/geo/autocomplete/?q=gr&session=abc")
         post.assert_not_called()
         self.assertEqual(r.data, {"results": []})
-        r = self.as_user(self.customer).get("/api/client/geo/autocomplete/?q=green&session=bad token!")
+        r = self.lookup(self.customer, "/api/client/geo/autocomplete/?q=green&session=bad token!")
         self.assertEqual(r.status_code, 400)
         with mock.patch("users.services.google_maps._post", return_value=resp(429, json_data={})):
-            r = self.as_user(self.customer).get("/api/client/geo/autocomplete/?q=quota+test&session=abc")
+            r = self.lookup(self.customer, "/api/client/geo/autocomplete/?q=quota+test&session=abc")
         self.assertEqual((r.status_code, r.data["code"]), (503, "geo_search_unavailable"))
 
     @override_settings(**KEYS)
     def test_place_details(self):
         data = {"location": {"latitude": 28.61, "longitude": 77.21}, "formattedAddress": "Green Park"}
         with mock.patch("users.services.google_maps._get", return_value=resp(200, json_data=data)) as get:
-            r = self.as_user(self.agent).get("/api/crm/geo/place/?place_id=ChIJplace0001&session=s1")
-        self.assertEqual(r.data, {"label": "Green Park", "lat": 28.61, "lng": 77.21, "place_id": "ChIJplace0001"})
-        self.assertEqual(get.call_args.kwargs["headers"]["X-Goog-FieldMask"], "location,formattedAddress")
-        self.assertEqual(get.call_args.kwargs["params"], {"sessionToken": "s1"})
-        self.assertTrue(get.call_args.args[0].endswith("/places/ChIJplace0001"))
-        # the save re-resolves from the cache (no Google call)
-        with mock.patch("users.services.google_maps._get") as get:
+            r = self.lookup(self.agent, "/api/crm/geo/place/?place_id=ChIJplace0001&session=s1")
+        self.assertEqual({k: r.data[k] for k in ("label", "lat", "lng", "place_id")},
+                         {"label": "Green Park", "lat": 28.61, "lng": 77.21, "place_id": "ChIJplace0001"})
+        first = get.call_args_list[0]  # (then the pincode reverse fallback: no postal_code here)
+        self.assertEqual(first.kwargs["headers"]["X-Goog-FieldMask"], "location,formattedAddress,addressComponents,types")
+        self.assertEqual(first.kwargs["params"], {"sessionToken": "s1"})
+        self.assertTrue(first.args[0].endswith("/places/ChIJplace0001"))
+        # the save re-resolves from the cache (no place lookup; only the D1 postal_code reverse)
+        with mock.patch("users.services.google_maps._get", return_value=resp(200, json_data={"status": "ZERO_RESULTS"})) as get:
             r = self.post_geo(self.agent, self.booking_url(self.b1), method="search", place_id="ChIJplace0001")
-        get.assert_not_called()
+        self.assertEqual([c.kwargs["params"].get("latlng") is not None for c in get.call_args_list], [True])
         self.assertEqual((r.status_code, r.data["geo"]["lat"]), (200, 28.61))
-        r = self.as_user(self.agent).get("/api/crm/geo/place/?place_id=../../etc")
+        r = self.lookup(self.agent, "/api/crm/geo/place/?place_id=../../etc")
         self.assertEqual(r.status_code, 400)
         with mock.patch("users.services.google_maps._get", return_value=resp(404)):
-            r = self.as_user(self.agent).get("/api/crm/geo/place/?place_id=ChIJmissing01")
+            r = self.lookup(self.agent, "/api/crm/geo/place/?place_id=ChIJmissing01")
         self.assertEqual(r.status_code, 404)
 
     @override_settings(**KEYS)
     def test_reverse(self):
         data = {"status": "OK", "results": [{"formatted_address": "Near Green Park"}]}
         with mock.patch("users.services.google_maps._get", return_value=resp(200, json_data=data)) as get:
-            r = self.as_user(self.agent).get("/api/crm/geo/reverse/?lat=28.6139&lng=77.209")
-        self.assertEqual(r.data, {"label": "Near Green Park"})
+            r = self.lookup(self.agent, "/api/crm/geo/reverse/?lat=28.6139&lng=77.209")
+        self.assertEqual(r.data["label"], "Near Green Park")
         self.assertEqual(get.call_args.kwargs["params"]["latlng"], "28.613900,77.209000")
-        r = self.as_user(self.agent).get("/api/crm/geo/reverse/?lat=0&lng=0")
+        r = self.lookup(self.agent, "/api/crm/geo/reverse/?lat=0&lng=0")
         self.assertEqual(r.status_code, 400)
         with mock.patch("users.services.google_maps._get", return_value=resp(200, json_data={"status": "REQUEST_DENIED"})):
-            r = self.as_user(self.agent).get("/api/crm/geo/reverse/?lat=28.7&lng=77.3")
+            r = self.lookup(self.agent, "/api/crm/geo/reverse/?lat=28.7&lng=77.3")
         self.assertEqual(r.status_code, 503)
 
     @override_settings(**KEYS)
@@ -903,34 +914,38 @@ class HelperEndpointTests(GeoAPIBase):
             "location": {"lat": 28.55, "lng": 77.2},
             "viewport": {"northeast": {"lat": 28.6, "lng": 77.25}, "southwest": {"lat": 28.5, "lng": 77.15}}}}]}
         with mock.patch("users.services.google_maps._get", return_value=resp(200, json_data=area)):
-            r = self.as_user(self.customer).get(f"/api/client/geo/center/?near={self.addr.pk}")
+            r = self.lookup(self.customer, f"/api/client/geo/center/?near={self.addr.pk}")
         self.assertEqual(r.data, {"lat": 28.55, "lng": 77.2, "zoom": 14, "kind": "area"})
-        self.post_geo(self.customer, self.client_addr_url(self.addr), **self.pin())
-        r = self.as_user(self.customer).get(f"/api/client/geo/center/?near={self.addr.pk}")
+        with mock.patch("users.services.google_maps._get", return_value=resp(200, json_data={"status": "ZERO_RESULTS"})):
+            self.post_geo(self.customer, self.client_addr_url(self.addr), **self.pin())
+        r = self.lookup(self.customer, f"/api/client/geo/center/?near={self.addr.pk}")
         self.assertEqual(r.data["kind"], "pin")
 
     @override_settings(**KEYS)
     def test_customer_search_throttle(self):
         ok = {"status": "ZERO_RESULTS"}
         with mock.patch("users.services.google_maps._get", return_value=resp(200, json_data=ok)):
-            codes = [self.as_user(self.customer).get(f"/api/client/geo/search/?q=place+{i}").status_code for i in range(11)]
-            self.assertEqual(codes[:10], [200] * 10)
-            self.assertEqual(codes[10], 429)
-            # staff limit is 20/min, counted separately per endpoint
-            codes = [self.as_user(self.agent).get(f"/api/crm/geo/search/?q=place+{i}").status_code for i in range(21)]
+            # customer: 40/min, one bucket shared by search / autocomplete / place / reverse
+            codes = [self.lookup(self.customer, f"/api/client/geo/search/?q=place+{i}").status_code for i in range(30)]
+            codes += [self.lookup(self.customer, f"/api/client/geo/reverse/?lat=28.6&lng=77.{i + 10}").status_code
+                      for i in range(10)]
+            self.assertEqual(codes, [200] * 40)
+            r = self.lookup(self.customer, "/api/client/geo/autocomplete/?q=green&session=s")
+            self.assertEqual(r.status_code, 429)
+            # staff: 60/min
+            codes = [self.lookup(self.agent, f"/api/crm/geo/search/?q=place+{i}").status_code for i in range(61)]
             self.assertEqual(codes.count(429), 1)
-            r = self.as_user(self.agent).get("/api/crm/geo/reverse/?lat=28.6&lng=77.2")
-            self.assertEqual(r.status_code, 200)
+            self.assertEqual(codes[-1], 429)
 
     def test_customer_daily_search_throttle(self):
         from users.apis.geo import GeoSearchDayThrottle
         t = GeoSearchDayThrottle()
         req = mock.Mock(path="/api/client/geo/search/", user=self.customer)
         t.allow_request(req, mock.Mock(geo_endpoint="search"))
-        self.assertEqual((t.num_requests, t.duration), (50, 86400))
+        self.assertEqual((t.num_requests, t.duration), (150, 86400))
         req.path = "/api/crm/geo/search/"
         t.allow_request(req, mock.Mock(geo_endpoint="search"))
-        self.assertEqual((t.num_requests, t.duration), (300, 86400))
+        self.assertEqual((t.num_requests, t.duration), (600, 86400))
 
     def test_config(self):
         self.client.force_authenticate(None)
@@ -958,7 +973,7 @@ class PrivacyTests(GeoAPIBase):
     def test_google_logs_have_no_query_or_key(self):
         with self.assertLogs("users.geo", level="INFO") as logs, \
                 mock.patch("users.services.google_maps._get", return_value=resp(200, json_data={"status": "ZERO_RESULTS"})):
-            self.as_user(self.agent).get("/api/crm/geo/search/?q=secret+street+name")
+            self.lookup(self.agent, "/api/crm/geo/search/?q=secret+street+name")
         text = "\n".join(logs.output)
         self.assertNotIn("secret", text)
         self.assertNotIn("srv-test-key", text)
@@ -1107,7 +1122,7 @@ class SearchBroadResultTests(GeoAPIBase):
     def search(self, results, q):
         data = {"status": "OK", "results": results}
         with mock.patch("users.services.google_maps._get", return_value=resp(200, json_data=data)):
-            r = self.as_user(self.agent).get(f"/api/crm/geo/search/?q={q}")
+            r = self.lookup(self.agent, f"/api/crm/geo/search/?q={q}")
         self.assertEqual(r.status_code, 200)
         return r.data["results"]
 
@@ -1129,3 +1144,42 @@ class SearchBroadResultTests(GeoAPIBase):
             self.result("Aurobindo Marg, New Delhi", ["route"], "ChIJroute0001"),
         ], "green+park")
         self.assertEqual([r["place_id"] for r in rows], ["ChIJpremise01", "ChIJroute0001"])
+
+
+
+class LookupMethodTests(GeoAPIBase):
+    """S8: lookups are POST with a JSON body; GET is gone; inputs never in a URL or our logs."""
+
+    ENDPOINTS = ("search", "autocomplete", "place", "reverse", "center", "parse")
+
+    def test_get_is_405(self):
+        for ep in self.ENDPOINTS:
+            for prefix, user in (("crm", self.agent), ("client", self.customer)):
+                r = self.as_user(user).get(f"/api/{prefix}/geo/{ep}/?q=green+park&lat=28.6&lng=77.2&place_id=ChIJplace0001")
+                self.assertEqual(r.status_code, 405, (prefix, ep))
+        self.assertEqual(self.as_user(self.customer).get("/api/geo/config/").status_code, 200)
+
+    def test_query_string_ignored(self):
+        r = self.as_user(self.customer).post("/api/client/geo/search/?q=green+park", {}, format="json")
+        self.assertEqual((r.status_code, r.data["code"]), (400, "query_too_short"))
+
+    def test_numbers_and_junk_in_body(self):
+        r = self.as_user(self.customer).post("/api/client/geo/center/", {"near": self.addr.pk}, format="json")
+        self.assertEqual(r.status_code, 200)
+        r = self.as_user(self.customer).post("/api/client/geo/reverse/", {"lat": {"x": 1}, "lng": [1]}, format="json")
+        self.assertEqual((r.status_code, r.data["code"]), (400, "invalid_coordinates"))
+        r = self.as_user(self.customer).post("/api/client/geo/search/", ["not", "a", "dict"], format="json")
+        self.assertEqual((r.status_code, r.data["code"]), (400, "query_too_short"))
+
+    @override_settings(**KEYS)
+    def test_body_never_logged(self):
+        data = {"status": "OK", "results": [{"formatted_address": "Secret Lane", "place_id": "ChIJsecret0001",
+                                             "geometry": {"location": {"lat": 28.61, "lng": 77.21}}}]}
+        with self.assertLogs("users.geo", level="INFO") as logs, \
+                mock.patch("users.services.google_maps._get", return_value=resp(200, json_data=data)):
+            self.lookup(self.customer, "/api/client/geo/search/?q=secret+lane+society")
+            self.lookup(self.customer, "/api/client/geo/reverse/?lat=28.6139&lng=77.2090")
+            self.lookup(self.customer, "/api/client/geo/place/?place_id=ChIJsecret0001&main_text=Secret")
+        text = "\n".join(logs.output)
+        for bad in ("secret", "Secret", "28.61", "77.20", "77.21", "ChIJ"):
+            self.assertNotIn(bad, text)
