@@ -16,6 +16,9 @@ class BookingActionTracker(models.Model):
         ("restore", "Restored"),
         ("document_deactivate", "Document Removed"),
         ("document_restore", "Document Restored"),
+        # Customer geo pin set / replaced / removed from this booking
+        # (users.services.geo; notes never carry coordinates).
+        ("location_update", "Location Updated"),
         ("other", "Other"),
     ]
 
