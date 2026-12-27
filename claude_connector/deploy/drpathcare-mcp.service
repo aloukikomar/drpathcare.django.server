@@ -1,0 +1,19 @@
+# /etc/systemd/system/drpathcare-mcp.service
+# Claude connector (remote MCP + OAuth sign-in), proxied by nginx on be.drpathcare.com (/mcp, /authorize, ...)
+[Unit]
+Description=DrPathCare Claude connector (read-only MCP server)
+After=network.target
+
+[Service]
+User=ec2-user
+WorkingDirectory=/home/ec2-user/work/drpathcare.django.server
+ExecStart=/home/ec2-user/work/drpathcare.django.server/.venv/bin/python manage.py claude_connector --http --host 127.0.0.1 --port 8020
+Restart=always
+RestartSec=3
+# hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

@@ -161,6 +161,7 @@ INSTALLED_APPS = [
     "leads",
     "storages",   # for boto3 if using django-storages
     # 'core',
+    "claude_connector",  # read-only MCP server for the Claude app (proof of concept)
 ]
 
 MIDDLEWARE = [
@@ -214,6 +215,22 @@ DATABASES = {
     # }
     'default': default,
 }
+
+# Claude connector: read-only role that can only SELECT the views in schema `mcp`
+# (created by `manage.py claude_connector_dbsetup`). Enabled when MCP_DB_PASSWORD
+# is set; without it the connector falls back to dev mode (checker-only guard).
+if os.getenv("MCP_DB_PASSWORD"):
+    DATABASES["mcp"] = {
+        **default,
+        "USER": os.getenv("MCP_DB_USER", "mcp_reader"),
+        "PASSWORD": os.getenv("MCP_DB_PASSWORD"),
+        "CONN_MAX_AGE": 0,
+        "OPTIONS": {**default.get("OPTIONS", {}), "options": "-c search_path=mcp -c default_transaction_read_only=on"},
+        "TEST": {"MIRROR": "default"},
+    }
+
+# Public URL of the Claude connector (OAuth issuer + MCP endpoint), e.g. https://mcp.drpathcare.com
+CLAUDE_CONNECTOR_PUBLIC_URL = os.getenv("CLAUDE_CONNECTOR_PUBLIC_URL", "http://127.0.0.1:8020")
 
 
 # Password validation
