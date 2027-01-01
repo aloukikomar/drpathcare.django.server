@@ -3,6 +3,7 @@ from rest_framework.routers import DefaultRouter
 from django.urls import path, include
 from .views import BookingPublicDetailView
 from bookings.apis.time_slots import TimeSlotListAPIView
+from bookings.apis import phlebo_tracking as tracker
 from bookings.apis import (
     BookingViewSet,
     BookingItemViewSet,
@@ -20,6 +21,7 @@ from bookings.apis import (
     BookingBulkUpdateViewSet,
     CallConnectAPIView,
 )
+from bookings.apis.call_connect import CallConnectOptionsAPIView
 
 # -----------------------------------------------------
 # 🔹 Router registration for all API endpoints
@@ -54,8 +56,20 @@ router.register(r'coupon-redemptions', CouponRedemptionViewSet, basename='coupon
 # 🔹 URL patterns
 # -----------------------------------------------------
 urlpatterns = [
+    # Phlebo live tracker (PLAN_geo_phase2_phlebo_tracker.md). Before the router.
+    path("crm/phlebo/tracking-status/", tracker.TrackingStatusView.as_view(), name="phlebo-tracking-status"),
+    path("crm/phlebo/tracking-state/", tracker.TrackingStateView.as_view(), name="phlebo-tracking-state"),
+    path("crm/phlebo/consent/", tracker.ConsentView.as_view(), name="phlebo-consent"),
+    path("crm/phlebo/locations/", tracker.LocationUploadView.as_view(), name="phlebo-locations"),
+    path("crm/phlebo/<int:phlebo_id>/trail/", tracker.TrailView.as_view(), name="phlebo-trail"),
+    path("crm/phlebo/<int:phlebo_id>/stop-today/", tracker.StopTodayView.as_view(), name="phlebo-stop-today"),
+    path("crm/phlebo-tracker/access/", tracker.TrackerAccessView.as_view(), name="phlebo-tracker-access"),
+    path("crm/phlebo-tracker/", tracker.TrackerView.as_view(), name="phlebo-tracker"),
+    path("crm/bookings/<uuid:pk>/map/", tracker.BookingMapView.as_view(), name="crm-booking-map"),
+    path("crm/bookings/<uuid:pk>/address/", tracker.BookingAddressView.as_view(), name="crm-booking-address"),
     path('', include(router.urls)),
     path("calls/connect/", CallConnectAPIView.as_view()),
+    path("calls/connect/options/", CallConnectOptionsAPIView.as_view()),
     # Public: active visit time slots for the CRM / website dropdowns
     path("time-slots/", TimeSlotListAPIView.as_view(), name="time-slots"),
     path(

@@ -4,7 +4,7 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.decorators import action
 from django.db import transaction
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError
 
 from bookings.models import Booking, BookingItem, BookingActionTracker
 from bookings.serializers import BookingSerializer
@@ -13,6 +13,11 @@ from bookings.utils.calculations import get_booking_calculations
 from bookings.utils.time_slots import validate_time_slot
 from users.permissions import IsStaffUser
 
+
+
+class Conflict(APIException):
+    status_code = 409
+    default_code = "status_locked"
 
 
 class BookingBulkUpdateViewSet(GenericViewSet):
@@ -31,6 +36,32 @@ class BookingBulkUpdateViewSet(GenericViewSet):
         data = serializer.validated_data
         actions = data["actions"]
         remarks = data["remarks"]
+
+        # -------------------------
+        # UPDATE ADDRESS (first: the status lock reads the saved status)
+        # -------------------------
+        if "update_address" in actions:
+            address_id = data.get("address")
+
+            if not address_id:
+                raise ValidationError({"address": "Address is required"})
+
+            # Same rules as POST crm/bookings/<id>/address/: the booking must be
+            # visible to the caller, the address must be the customer's, locked
+            # from sample_collected on; the status is NOT reset.
+            from users.apis.geo import visible_bookings
+            from bookings.services.booking_address import AddressChangeError, change_booking_address
+
+            if not visible_bookings(request.user).filter(pk=booking.pk).exists():
+                raise NotFound("Booking not found.")
+            try:
+                change_booking_address(booking, address_id, request.user, remarks, save=False)
+            except AddressChangeError as e:
+                if e.status == 409:
+                    raise Conflict(e.payload())
+                if e.status == 403:
+                    raise PermissionDenied(e.detail)
+                raise ValidationError({"address": e.detail, "code": e.code})
 
         # -------------------------
         # UPDATE ITEMS
@@ -122,19 +153,6 @@ class BookingBulkUpdateViewSet(GenericViewSet):
                 result["base_total"] - result["final_amount"]
             )
             booking.coupon_id = coupon_id or None
-
-        # -------------------------
-        # UPDATE ADDRESS
-        # -------------------------
-        if "update_address" in actions:
-            address_id = data.get("address")
-
-            if not address_id:
-                raise ValidationError({"address": "Address is required"})
-
-            booking.address_id = address_id
-            booking.status = "open"
-
 
         # -------------------------
         # UPDATE SCHEDULE

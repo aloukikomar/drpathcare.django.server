@@ -56,6 +56,28 @@ REASON_NOT_OWNER = "You can only set the location of your own address."
 REASON_INACTIVE = "This booking is deactivated."
 REASON_NO_ADDRESS = "This booking has no address."
 REASON_LOGIN = "Log in to set a location."
+REASON_VISIT_COMPLETE = "Visit is complete. Update the pin from the customer's addresses."
+REASON_BOOKING_CANCELLED = "Booking is cancelled. Update the pin from the customer's addresses."
+REASON_BOOKING_PAID = "Booking is paid. Update the pin from the customer's addresses."
+# Booking context only: once the visit is paid / done (or cancelled) the pin
+# is edited from Customers -> Addresses, not from the booking (2026-12-31).
+BOOKING_GEO_LOCKED_STATUSES = frozenset({
+    "payment_collected", "report_uploaded", "health_manager", "dietitian", "completed", "cancelled",
+})
+
+
+def booking_geo_locked(booking) -> bool:
+    return getattr(booking, "status", None) in BOOKING_GEO_LOCKED_STATUSES
+
+
+def geo_locked_reason(booking) -> str:
+    """Why a locked booking's pin can't be set (text only, no code)."""
+    status = getattr(booking, "status", None)
+    if status == "cancelled":
+        return REASON_BOOKING_CANCELLED
+    if status == "payment_collected":
+        return REASON_BOOKING_PAID
+    return REASON_VISIT_COMPLETE
 
 DIRECTIONS_BASE = "https://www.google.com/maps/dir/?api=1&destination="
 
@@ -144,6 +166,8 @@ def booking_permission(user, booking, request=None, assigned_ids: Optional[Itera
         return False, REASON_INACTIVE
     if not is_staff_user(user):
         return False, REASON_NOT_IN_STACK
+    if booking_geo_locked(booking):
+        return False, geo_locked_reason(booking)
     if is_admin_user(user):
         return True, None
     if assigned_ids is None:

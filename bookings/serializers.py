@@ -421,6 +421,10 @@ class BookingSerializer(BookingGeoFieldsMixin, SoftDeleteFieldsMixin, serializer
         if isinstance(detail, dict):
             detail["geo_can_edit"] = data.get("geo_can_edit")
             detail["geo_edit_reason"] = data.get("geo_edit_reason")
+            # Paid / done / cancelled visit: no "Remove location" here either.
+            from users.services.geo import booking_geo_locked
+            if booking_geo_locked(instance) and "geo_can_clear" in detail:
+                detail["geo_can_clear"] = False
         return data
 
     def get_team(self, obj):

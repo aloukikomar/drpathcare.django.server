@@ -117,6 +117,10 @@ def apply_update_agent(booking, new_agent_id):
         role_id = user.role.id
         to_remove = booking.assigned_users.filter(role_id=role_id)
         if to_remove.exists():
+            if user.role.name == "Phlebo":
+                # Phlebo tracker: the old phlebo's app shows "moved to another phlebo".
+                from bookings.services.phlebo_tracking import note_reassigned
+                note_reassigned(booking, [u.id for u in to_remove if u.id != user.id])
             booking.assigned_users.remove(*to_remove)
         booking.assigned_users.add(user.id)
 
@@ -124,10 +128,13 @@ def apply_update_agent(booking, new_agent_id):
             booking.status = role_status(user.role.name)
             booking.save(update_fields=["status"])
             if user.role.name in ['Phlebo']:
+                from bookings.services.phlebo_nudges import assignment_push_text
+                body, kind = assignment_push_text(booking, user)
                 send_expo_push_notification(
                     user_ids=[user.id],
                     title="Boking Assigned",
-                    body="Booking Ref: " + str(booking.ref_id) + " Assigned.",
+                    body=body,
+                    extra_data={"booking_id": str(booking.id), "kind": kind},
                 )
 
 

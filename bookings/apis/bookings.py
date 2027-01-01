@@ -215,6 +215,29 @@ class BookingViewSet(viewsets.ModelViewSet):
 
 
 
+    def update(self, request, *args, **kwargs):
+        response = super().update(request, *args, **kwargs)
+        # Phlebo live tracker: after the phlebo's own sample / payment / status
+        # action, tell the app whether to keep sharing (stops at once when the
+        # last visit of the day is done). perform_update has committed here.
+        from bookings.services.phlebo_tracking import action_hint, is_phlebo, record_action_arrival
+        if is_phlebo(request.user) and isinstance(response.data, dict):
+            try:
+                # Sample / payment / document by the phlebo: they're at the door.
+                if 200 <= response.status_code < 300:
+                    record_action_arrival(request.user, self.get_object(), request.data.get("action_type"),
+                                          request.data.get("status"))
+            except Exception:
+                logger.exception("phlebo action arrival failed")
+            try:
+                hint = action_hint(request.user)
+            except Exception:
+                logger.exception("phlebo tracking hint failed")
+                hint = None
+            if hint is not None:
+                response.data["phlebo_tracking"] = hint
+        return response
+
     @transaction.atomic
     def perform_update(self, serializer):
         booking = serializer.instance

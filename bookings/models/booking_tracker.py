@@ -19,6 +19,14 @@ class BookingActionTracker(models.Model):
         # Customer geo pin set / replaced / removed from this booking
         # (users.services.geo; notes never carry coordinates).
         ("location_update", "Location Updated"),
+        # Phlebo live tracker (geofence / "I'm here" / prepaid "Visit done";
+        # notes never carry coordinates).
+        ("phlebo_arrived", "Phlebo Arrived"),
+        ("phlebo_left", "Phlebo Left"),
+        ("visit_done", "Visit Done"),
+        # Visit address switched to another saved address of the customer
+        # (bookings.services.booking_address; notes: pincode + remarks only).
+        ("address_change", "Address Changed"),
         ("other", "Other"),
     ]
 

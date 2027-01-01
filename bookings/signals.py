@@ -91,6 +91,9 @@ def capture_old_booking_state(sender, instance, **kwargs):
         instance._old_status = old.status
         instance._old_payment_status = old.payment_status
         instance._old_customer_status = old.customer_status
+        # Phlebo tracker "became today" push (bookings.services.phlebo_nudges).
+        instance._old_scheduled_date = old.scheduled_date
+        instance._old_is_active = old.is_active
     except Booking.DoesNotExist:
         instance._old_status = None
         instance._old_payment_status = None
@@ -197,3 +200,15 @@ def post_save_booking_handler(sender, instance: Booking, created, **kwargs):
 
     # Run after commit, async (so no blocking)
     transaction.on_commit(lambda: _dispatch_after_commit(_process_after_commit))
+
+
+# ============================================================
+# Phlebo live tracker: "DP...12 is now today" push (plan 2.4(5) / 2.6(2)).
+# Behind PHLEBO_NUDGES_ENABLED; sent after commit; one per booking/phlebo/day.
+# ============================================================
+@receiver(post_save, sender=Booking, dispatch_uid="phlebo_became_today")
+def post_save_phlebo_became_today(sender, instance: Booking, created, **kwargs):
+    if created:
+        return
+    from bookings.services.phlebo_nudges import booking_saved
+    booking_saved(instance)

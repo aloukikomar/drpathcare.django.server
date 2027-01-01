@@ -240,6 +240,23 @@ GOOGLE_MAPS_SERVER_KEY = (os.getenv("GOOGLE_MAPS_SERVER_KEY") or "").strip() or 
 GOOGLE_MAPS_BROWSER_KEY = (os.getenv("GOOGLE_MAPS_BROWSER_KEY") or "").strip() or None
 GOOGLE_MAPS_MAP_ID = (os.getenv("GOOGLE_MAPS_MAP_ID") or "").strip() or None
 
+# Phlebo live tracker (PLAN_geo_phase2_phlebo_tracker.md section 9). All
+# default off. A PhleboTrackingSwitch row in Django admin (force_off) turns
+# tracking off without a deploy.
+def _env_bool(name, default=False):
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+PHLEBO_TRACKING_ENABLED = _env_bool("PHLEBO_TRACKING_ENABLED")
+PHLEBO_NUDGES_ENABLED = _env_bool("PHLEBO_NUDGES_ENABLED")
+# Bump when the disclosure text changes: every phlebo is asked again.
+PHLEBO_CONSENT_VERSION = (os.getenv("PHLEBO_CONSENT_VERSION") or "2026-12-v1").strip()
+# Lowest app versionCode that can share location ("App outdated" below it).
+PHLEBO_MIN_APP_VERSION = int(os.getenv("PHLEBO_MIN_APP_VERSION") or 26)
+
 
 # Password validation
 # https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators
@@ -330,6 +347,9 @@ REST_FRAMEWORK = {
         "geo_search_day": "600/day",
         "geo_search_client": "40/min",
         "geo_search_client_day": "150/day",
+        # Phlebo location uploads: burst 3 per 10 s, 6 per minute.
+        "phlebo_upload_burst": "3/10s",
+        "phlebo_upload": "6/min",
     },
 }
 

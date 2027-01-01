@@ -121,3 +121,32 @@ class TimeSlotAdmin(admin.ModelAdmin):
     def deactivate_selected(self, request, queryset):
         n = queryset.update(is_active=False)
         self.message_user(request, f"{n} slot(s) deactivated.")
+
+
+# Phlebo live tracker: emergency off switch without a deploy (plan section 9)
+# and read-only audit / attendance records. No coordinates are listed here.
+from .models import PhleboTrackingSwitch, PhleboTrackingSession, PhleboViewLog, PhleboTrackingOverride  # noqa: E402
+
+
+@admin.register(PhleboTrackingSwitch)
+class PhleboTrackingSwitchAdmin(admin.ModelAdmin):
+    list_display = ("__str__", "force_off", "note", "updated_at")
+
+
+@admin.register(PhleboTrackingSession)
+class PhleboTrackingSessionAdmin(admin.ModelAdmin):
+    list_display = ("phlebo", "started_at", "ended_at", "start_trigger", "end_reason", "app_version")
+    list_filter = ("end_reason", "start_trigger")
+    readonly_fields = [f.name for f in PhleboTrackingSession._meta.fields]
+
+
+@admin.register(PhleboViewLog)
+class PhleboViewLogAdmin(admin.ModelAdmin):
+    list_display = ("at", "viewer", "kind", "phlebo", "booking")
+    list_filter = ("kind",)
+    readonly_fields = [f.name for f in PhleboViewLog._meta.fields]
+
+
+@admin.register(PhleboTrackingOverride)
+class PhleboTrackingOverrideAdmin(admin.ModelAdmin):
+    list_display = ("phlebo", "date", "stopped_by", "at", "cleared_at", "cleared_by")
