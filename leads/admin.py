@@ -1,3 +1,4 @@
+from django import forms
 from django.contrib import admin
 
 from .models import Lead, LeadActivity, LeadItem
@@ -22,8 +23,22 @@ class LeadActivityInline(admin.TabularInline):
         return False
 
 
+class LeadAdminForm(forms.ModelForm):
+    class Meta:
+        model = Lead
+        fields = "__all__"
+
+    def clean(self):
+        data = super().clean()
+        # Every new lead needs a follow-up (as on the API); edits are unaffected.
+        if self.instance.pk is None and not data.get("next_follow_up_at"):
+            self.add_error("next_follow_up_at", "Set a follow-up date and time.")
+        return data
+
+
 @admin.register(Lead)
 class LeadAdmin(admin.ModelAdmin):
+    form = LeadAdminForm
     list_display = ("ref_id", "name", "mobile", "status", "assigned_to", "next_follow_up_at")
     list_filter = ("status", "source")
     search_fields = ("ref_id", "name", "mobile")

@@ -15,6 +15,7 @@ from rest_framework import serializers
 from rest_framework.test import APIClient, APITestCase
 
 from bookings.models import Booking
+from bookings.utils.dates import IST
 from lab.models import LabTest, Package
 from notifications.models import Enquiry
 from users.models import Location, Patient, Role, User
@@ -49,6 +50,21 @@ def next_mobile():
 
 def iso(dt):
     return dt.isoformat()
+
+
+CREATE_URLS = ("/api/leads/", "/api/leads/from-enquiry/")
+
+
+def with_follow_up(url, data):
+    """Lead creates need a follow-up (2027-01-02 rule): the helpers send one
+    like every client must, unless the test sets the key itself (None = omit)."""
+    data = dict(data or {})
+    if url in CREATE_URLS:
+        if "next_follow_up_at" not in data:
+            data["next_follow_up_at"] = (timezone.now() + timedelta(days=1)).isoformat()
+        elif data["next_follow_up_at"] is None:
+            data.pop("next_follow_up_at")
+    return data
 
 
 # ==========================================================================
@@ -143,7 +159,7 @@ class LeadAPITestBase(APITestCase):
         return self.client
 
     def post(self, user, url, data=None):
-        return self.as_user(user).post(url, data or {}, format="json")
+        return self.as_user(user).post(url, with_follow_up(url, data), format="json")
 
     def patch(self, user, url, data):
         return self.as_user(user).patch(url, data, format="json")
@@ -202,7 +218,7 @@ class CreateTests(LeadAPITestBase):
         self.assertEqual(d["source"], "other")
         self.assertEqual(d["assigned_to"], {"id": self.agent1.id, "name": "Ravi Test", "role": "Agent"})
         self.assertEqual(d["created_by"]["id"], self.agent1.id)
-        self.assertEqual(d["follow_up_state"], "none")
+        self.assertEqual(d["follow_up_state"], "upcoming")   # follow-up required (tomorrow, from the helper)
         self.assertEqual(d["last_note"], "Created — Lead created")
         self.assertEqual(d["permissions"], {"can_edit": True, "can_assign": False, "can_delete": False,
                                             "can_convert": True, "can_view_mobile": True,
@@ -1557,7 +1573,8 @@ class DuplicateConcurrencyTests(TransactionTestCase):
                 client.force_authenticate(user)
                 if barrier:
                     barrier.wait(timeout=5)
-                results.append(client.post("/api/leads/", payload, format="json").status_code)
+                results.append(client.post("/api/leads/", with_follow_up("/api/leads/", payload),
+                                           format="json").status_code)
             finally:
                 connection.close()
         t = threading.Thread(target=run)
@@ -1588,3 +1605,108 @@ class DuplicateConcurrencyTests(TransactionTestCase):
         t.join(15)
         self.assertEqual(results, [409])
         self.assertEqual(Lead.objects.count(), 1)
+
+
+# ==========================================================================
+# Every new lead needs a follow-up (user rule 2027-01-02)
+# ==========================================================================
+class FollowUpRequiredTests(LeadAPITestBase):
+    MSG = {"next_follow_up_at": ["Set a follow-up date and time."]}
+
+    def raw_post(self, user, url, data):
+        return self.as_user(user).post(url, data, format="json")
+
+    def test_create_without_follow_up_is_400(self):
+        body = {"name": "Priya Fake", "mobile": next_mobile()}
+        r = self.raw_post(self.agent1, "/api/leads/", body)
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.json(), self.MSG)
+        for empty in (None, ""):
+            r = self.raw_post(self.agent1, "/api/leads/", {**body, "next_follow_up_at": empty})
+            self.assertEqual((r.status_code, r.json()), (400, self.MSG), repr(empty))
+        self.assertFalse(Lead.objects.exists())
+
+    def test_reported_with_other_field_errors(self):
+        r = self.raw_post(self.agent1, "/api/leads/", {"name": "A", "mobile": "12345"})
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(set(r.json()), {"name", "mobile", "next_follow_up_at"})
+        self.assertEqual(r.json()["next_follow_up_at"], self.MSG["next_follow_up_at"])
+
+    def test_existing_rules_still_apply(self):
+        body = {"name": "Priya Fake", "mobile": next_mobile()}
+        r = self.raw_post(self.agent1, "/api/leads/", {**body, "next_follow_up_at": (
+            timezone.now() - timedelta(days=2)).isoformat()})
+        self.assertEqual(r.json(), {"next_follow_up_at": ["Follow-up can't be in a past day."]})
+        r = self.raw_post(self.agent1, "/api/leads/", {**body, "next_follow_up_at": "soon"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("next_follow_up_at", r.json())
+        self.assertNotEqual(r.json(), self.MSG)
+
+    def test_create_with_follow_up_saves_it(self):
+        fu = timezone.now() + timedelta(hours=3)
+        r = self.raw_post(self.agent1, "/api/leads/", {"name": "Priya Fake", "mobile": next_mobile(),
+                                                       "next_follow_up_at": fu.isoformat()})
+        self.assertEqual(r.status_code, 201, r.content)
+        lead = Lead.objects.get(pk=r.json()["id"])
+        self.assertEqual(lead.next_follow_up_at, fu)
+
+    def test_from_enquiry_needs_a_follow_up(self):
+        enq = Enquiry.objects.create(name="Priya", mobile=next_mobile(), enquiry="CBC", agent=self.agent1)
+        r = self.raw_post(self.agent1, "/api/leads/from-enquiry/", {"enquiry_id": enq.id})
+        self.assertEqual((r.status_code, r.json()), (400, self.MSG))
+        r = self.raw_post(self.agent1, "/api/leads/from-enquiry/", {
+            "enquiry_id": enq.id, "next_follow_up_at": (timezone.now() - timedelta(days=2)).isoformat()})
+        self.assertEqual(r.json(), {"next_follow_up_at": ["Follow-up can't be in a past day."]})
+        self.assertFalse(Lead.objects.filter(enquiry=enq).exists())
+        enq.refresh_from_db()
+        self.assertTrue(enq.is_active)
+
+    def test_from_enquiry_happy_path(self):
+        enq = Enquiry.objects.create(name="Priya", mobile=next_mobile(), enquiry="CBC", agent=self.agent1)
+        fu = timezone.now() + timedelta(hours=2)
+        r = self.raw_post(self.agent1, "/api/leads/from-enquiry/",
+                          {"enquiry_id": enq.id, "next_follow_up_at": fu.isoformat()})
+        self.assertEqual(r.status_code, 201, r.content)
+        d = r.json()
+        self.assertEqual(d["follow_up_state"], "due_today" if fu.astimezone(IST).date() ==
+                         timezone.now().astimezone(IST).date() else "upcoming")
+        lead = Lead.objects.get(pk=d["id"])
+        self.assertEqual(lead.next_follow_up_at, fu)
+        act = LeadActivity.objects.get(lead=lead, kind="created")
+        self.assertEqual(act.follow_up_at, fu)
+        self.assertEqual(act.meta, {"enquiry_id": enq.id})
+
+    def test_from_enquiry_existing_and_duplicate_need_no_follow_up(self):
+        enq = Enquiry.objects.create(name="Priya", mobile=next_mobile(), enquiry="CBC", agent=self.agent1)
+        first = self.post(self.agent1, "/api/leads/from-enquiry/", {"enquiry_id": enq.id})
+        self.assertEqual(first.status_code, 201)
+        again = self.raw_post(self.agent1, "/api/leads/from-enquiry/", {"enquiry_id": enq.id})
+        self.assertEqual(again.status_code, 200)
+        self.assertEqual(again.json()["id"], first.json()["id"])
+        # Another enquiry for a number with an open lead: 409, no follow-up asked.
+        enq2 = Enquiry.objects.create(name="Priya", mobile=enq.mobile, enquiry="Lipid", agent=self.agent1)
+        dup = self.raw_post(self.agent1, "/api/leads/from-enquiry/", {"enquiry_id": enq2.id})
+        self.assertEqual(dup.status_code, 409, dup.content)
+        self.assertEqual(dup.json()["code"], "duplicate_open_lead")
+
+    def test_edits_and_existing_leads_unaffected(self):
+        lead = self.make_lead(self.agent1)          # an older lead without a follow-up
+        self.assertIsNone(lead.next_follow_up_at)
+        r = self.patch(self.agent1, f"/api/leads/{lead.id}/", {"remarks": "Still fine"})
+        self.assertEqual(r.status_code, 200, r.content)
+        r = self.post(self.agent1, f"/api/leads/{lead.id}/status/", {"status": "contacted"})
+        self.assertEqual(r.status_code, 200, r.content)
+
+    def test_admin_add_form_requires_it(self):
+        from .admin import LeadAdminForm
+        data = {"name": "Priya Fake", "mobile": next_mobile(), "source": "other", "status": "new",
+                "assigned_to": self.agent1.id, "assigned_at_0": "2030-01-01", "assigned_at_1": "10:00:00",
+                "estimated_value": "0", "alt_mobile": "", "gender": "", "pincode": "", "city": "",
+                "state": "", "address_line": "", "preferred_time_slot": "", "remarks": "",
+                "lost_reason": "", "lost_note": ""}
+        form = LeadAdminForm(data=data)
+        self.assertFalse(form.is_valid())
+        self.assertEqual(form.errors["next_follow_up_at"], ["Set a follow-up date and time."])
+        form = LeadAdminForm(data=data, instance=self.make_lead(self.agent1))
+        form.is_valid()
+        self.assertNotIn("next_follow_up_at", form.errors)

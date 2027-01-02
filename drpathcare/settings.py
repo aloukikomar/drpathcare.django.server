@@ -173,6 +173,8 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    # Lead follow-up reminders: lazy, at most once a minute (leads/push.py).
+    "leads.middleware.LeadReminderTickMiddleware",
 ]
 
 ROOT_URLCONF = 'drpathcare.urls'
@@ -265,6 +267,15 @@ PUBLIC_SITE_URL = (os.getenv("PUBLIC_SITE_URL") or "https://drpathcare.com").str
 LOCATION_LINK_AUTOSEND = _env_bool("LOCATION_LINK_AUTOSEND")
 # Key for the stored (encrypted) link tokens. Empty = derived from SECRET_KEY.
 LOCATION_LINK_KEY = (os.getenv("LOCATION_LINK_KEY") or "").strip()
+
+# Lead pushes to the staff app (PLAN_mobile_leads_dashboard.md BE-2 / BE-3;
+# leads/push.py). Both default off; turned on at deploy.
+LEAD_PUSH_ENABLED = _env_bool("LEAD_PUSH_ENABLED")            # "New lead assigned"
+LEAD_REMINDERS_ENABLED = _env_bool("LEAD_REMINDERS_ENABLED")  # "Follow-up due"
+LEAD_REMINDER_LEAD_MINUTES = int(os.getenv("LEAD_REMINDER_LEAD_MINUTES") or 10)
+LEAD_REMINDER_CATCHUP_HOURS = int(os.getenv("LEAD_REMINDER_CATCHUP_HOURS") or 2)
+LEAD_REMINDER_QUIET_START = 21  # IST hour; no reminders 21:00-08:00
+LEAD_REMINDER_QUIET_END = 8
 
 # Website home-page "What our patients say" (content_management/google_reviews.py).
 # "static" = content_management/data/google_reviews.json (no Google calls, zero

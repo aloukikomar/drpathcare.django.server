@@ -10,6 +10,7 @@ from bookings.models import Booking, BookingItem, BookingActionTracker
 from bookings.serializers import BookingSerializer, BookingItemSerializer, BookingActionTrackerSerializer
 from decimal import Decimal
 from rest_framework.exceptions import ValidationError
+from bookings.services.ownership import check_customer_ownership, item_patient_ids
 from bookings.utils.calculations import get_booking_calculations
 from payments.utils import create_payment_link
 from payments.models import BookingPayment
@@ -152,6 +153,15 @@ class BookingViewSet(viewsets.ModelViewSet):
                 )
                 if patient_ids != own:
                     raise ValidationError({"items": "Unknown patient."})
+
+        # Everyone (staff included): the address and every patient must be
+        # the booking customer's.
+        customer = self.request.user if customer_checkout else serializer.validated_data.get("user")
+        check_customer_ownership(
+            getattr(customer, "pk", None),
+            address=serializer.validated_data.get("address"),
+            patient_ids=item_patient_ids(items_data),
+        )
 
         # ✅ 1. Validate calculations
         ok, result = get_booking_calculations(data, items_data, coupon_id)
@@ -337,6 +347,7 @@ class BookingViewSet(viewsets.ModelViewSet):
             if not items_data:
                 raise ValidationError({"items": "At least one booking item is required."})
 
+            check_customer_ownership(booking.user_id, patient_ids=item_patient_ids(items_data))
             coupon_id = data.get("coupon")
             ok, result = get_booking_calculations(data, items_data, coupon_id)
             if not ok:
@@ -442,6 +453,18 @@ class BookingViewSet(viewsets.ModelViewSet):
             pass
 
         else:
+            # A generic update may change the customer and / or the address:
+            # the result must still be one customer's address and patients.
+            vd = serializer.validated_data
+            new_customer = vd.get("user", booking.user)
+            changed_customer = "user" in vd and getattr(new_customer, "pk", None) != booking.user_id
+            check_customer_ownership(
+                getattr(new_customer, "pk", None),
+                address=vd.get("address", booking.address if booking.address_id else None)
+                if ("address" in vd or changed_customer) else None,
+                patient_ids=set(booking.items.exclude(patient__isnull=True).values_list("patient_id", flat=True))
+                if changed_customer else (),
+            )
             booking = serializer.save()
 
         # 🚫 Removed redundant booking.save()
@@ -565,9 +588,15 @@ class BookingItemViewSet(viewsets.ModelViewSet):
                 qs = qs.filter(patient_id=patient_id)
         return qs
 
+    @staticmethod
+    def _check_patient(booking, patient):
+        if booking is not None and patient is not None:
+            check_customer_ownership(booking.user_id, patient_ids=[patient.pk])
+
     @transaction.atomic
     def perform_create(self, serializer):
         ensure_booking_active(serializer.validated_data.get("booking"))
+        self._check_patient(serializer.validated_data.get("booking"), serializer.validated_data.get("patient"))
         item = serializer.save()
         BookingActionTracker.objects.create(
             booking=item.booking,
@@ -581,6 +610,8 @@ class BookingItemViewSet(viewsets.ModelViewSet):
         new_booking = serializer.validated_data.get("booking")
         if new_booking is not None:
             ensure_booking_active(new_booking)
+        vd = serializer.validated_data
+        self._check_patient(vd.get("booking", serializer.instance.booking), vd.get("patient", serializer.instance.patient))
         serializer.save()
 
     @transaction.atomic

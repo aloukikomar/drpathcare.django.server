@@ -71,6 +71,9 @@ class BookingBulkUpdateViewSet(GenericViewSet):
             if not items_data:
                 raise ValidationError({"items": "Items are required"})
 
+            from bookings.services.ownership import check_customer_ownership, item_patient_ids
+            check_customer_ownership(booking.user_id, patient_ids=item_patient_ids(items_data))
+
             coupon_id = data.get("coupon")
 
             ok, result = get_booking_calculations(

@@ -29,6 +29,7 @@ from .constants import (
 )
 from .models import Lead, LeadActivity, LeadItem
 from .permissions import IsLeadUser
+from .push import notify_assigned
 from .serializers import (
     ActivityCreateSerializer,
     LeadActivitySerializer,
@@ -105,6 +106,74 @@ def _parse_date(value, field):
         return datetime.strptime(str(value).strip(), "%Y-%m-%d").date()
     except (TypeError, ValueError):
         raise ValidationError({field: ["Enter a date in YYYY-MM-DD format."]})
+
+
+FOLLOW_UP_REQUIRED = "Set a follow-up date and time."
+
+
+def required_follow_up(raw):
+    """A new lead's follow-up: required, then the usual rules (validate_follow_up)."""
+    from rest_framework import serializers as drf_serializers
+
+    from .services import validate_follow_up
+
+    if raw in (None, ""):
+        raise ValidationError({"next_follow_up_at": [FOLLOW_UP_REQUIRED]})
+    try:
+        value = drf_serializers.DateTimeField().to_internal_value(raw)
+    except drf_serializers.ValidationError as exc:
+        raise ValidationError({"next_follow_up_at": list(exc.detail)})
+    return validate_follow_up(value)
+
+
+def conversion_prefill(request, lead, customer, patient) -> dict:
+    """customer_detail, patient_detail, addresses, default_address_id, booking_prefill."""
+    from lab.serializers import LabTestSerializer, PackageSerializer
+    from users.models import Address
+    from users.serializers import AddressSerializer, PatientSerializer, UserSerializer
+
+    ctx = {"request": request}
+    addresses = list(
+        Address.objects.filter(user=customer)
+        .select_related("user__role", "location", "geo_captured_by__role")
+        .order_by("-is_default", "id")
+    )
+    patient_detail = PatientSerializer(patient, context=ctx).data
+    items = []
+    for i in lead.items.select_related("lab_test__category", "package__category", "package__image") \
+            .prefetch_related("package__tests__category"):
+        product = i.lab_test if i.product_type == "lab_test" else i.package
+        if product is None:
+            continue  # product removed since: the agent adds a replacement
+        detail = (LabTestSerializer if i.product_type == "lab_test" else PackageSerializer)(product, context=ctx).data
+        items.append({
+            "product_type": i.product_type,
+            "product_id": product.id,
+            "patient": patient.id,
+            "patient_detail": patient_detail,
+            "base_price": detail.get("price"),
+            "offer_price": detail.get("offer_price") if detail.get("offer_price") is not None else detail.get("price"),
+            "lab_test_detail": detail if i.product_type == "lab_test" else None,
+            "package_detail": detail if i.product_type == "lab_package" else None,
+        })
+    # Only a slot booking create accepts (a TimeSlot label, as
+    # bookings.utils.time_slots.validate_time_slot checks); free text such as
+    # "7-9 AM" goes to preferred_time_slot_note for the app to show as a hint.
+    from bookings.models import TimeSlot
+    raw_slot = (lead.preferred_time_slot or "").strip()
+    slot_ok = bool(raw_slot) and TimeSlot.objects.filter(label=raw_slot).exists()
+    return {
+        "customer_detail": UserSerializer(customer, context=ctx).data,
+        "patient_detail": patient_detail,
+        "addresses": AddressSerializer(addresses, many=True, context=ctx).data,
+        "default_address_id": addresses[0].id if addresses else None,
+        "booking_prefill": {
+            "items": items,
+            "scheduled_date": lead.preferred_date.isoformat() if lead.preferred_date else None,
+            "scheduled_time_slot": raw_slot if slot_ok else "",
+            "preferred_time_slot_note": raw_slot if raw_slot and not slot_ok else None,
+        },
+    }
 
 
 class LeadViewSet(
@@ -314,7 +383,14 @@ class LeadViewSet(
     # ------------------------------------------------------------------
     def create(self, request):
         ser = LeadWriteSerializer(data=request.data)
-        ser.is_valid(raise_exception=True)
+        # Every new lead needs a follow-up (user rule 2027-01-02), reported
+        # together with any other field errors.
+        valid = ser.is_valid()
+        errors = dict(ser.errors) if not valid else {}
+        if request.data.get("next_follow_up_at") in (None, ""):  # missing, null or ""
+            errors["next_follow_up_at"] = [FOLLOW_UP_REQUIRED]
+        if errors:
+            raise ValidationError(errors)
         data = ser.validated_data
         assignee = self._resolve_assignee(data.get("assigned_to"))
         resolved = resolve_items(data.get("items"))
@@ -351,6 +427,7 @@ class LeadViewSet(
                 lead, request.user, "created", notes="Lead created",
                 follow_up_at=lead.next_follow_up_at, meta={"source": lead.source},
             )
+            notify_assigned(lead, request.user)
             return lead
 
         lead = self._save_guarding_duplicates(_create, numbers)
@@ -555,6 +632,7 @@ class LeadViewSet(
                         "to_user": {"id": assignee.id, "name": display_name(assignee)},
                     },
                 )
+                notify_assigned(lead, request.user)
         return Response(self.detail_data(lead.pk))
 
     # ------------------------------------------------------------------
@@ -623,6 +701,10 @@ class LeadViewSet(
             },
             "created_customer": created,
             "lead": self.detail_data(lead.pk),
+            # Additive (PLAN_mobile_leads_dashboard.md BE-1): full objects for
+            # the app's booking-create prefill, in the shapes its booking spine
+            # already uses (crm/users/{id}/, crm/addresses/, crm/patients/).
+            **conversion_prefill(request, lead, customer, patient),
         })
 
     @action(detail=True, methods=["post"])
@@ -778,6 +860,10 @@ class LeadViewSet(
 
         mobile = normalize_mobile(enquiry.mobile)
         numbers = [mobile]
+        # An open lead for this number: 409 with "Open existing lead", before
+        # asking for a follow-up (re-checked under the lock in _create).
+        check_no_open_duplicate(numbers, request.user)
+        follow_up_at = required_follow_up(request.data.get("next_follow_up_at"))
 
         raw_assignee = request.data.get("assigned_to")
         if raw_assignee not in (None, ""):
@@ -805,14 +891,16 @@ class LeadViewSet(
                 assigned_to=assignee,
                 assigned_at=now,
                 created_by=request.user,
+                next_follow_up_at=follow_up_at,
             )
             assign_ref_id(lead)
             log_activity(
                 lead, request.user, "created", notes=f"Created from enquiry #{enquiry.id}",
-                meta={"enquiry_id": enquiry.id},
+                follow_up_at=lead.next_follow_up_at, meta={"enquiry_id": enquiry.id},
             )
             enquiry.is_active = False
             enquiry.save(update_fields=["is_active"])
+            notify_assigned(lead, request.user)
             return lead
 
         lead = self._save_guarding_duplicates(_create, numbers)

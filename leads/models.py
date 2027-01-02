@@ -81,6 +81,11 @@ class Lead(models.Model):
     remarks = models.TextField(blank=True, default="")
 
     next_follow_up_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    # Follow-up reminder push (leads.push): the next_follow_up_at value a
+    # reminder was sent for. A new follow-up time differs, so it is reminded
+    # again; nothing to reset on the write paths.
+    followup_reminded_for = models.DateTimeField(null=True, blank=True)
+    followup_reminded_at = models.DateTimeField(null=True, blank=True)
     last_activity_at = models.DateTimeField(null=True, blank=True)
 
     lost_reason = models.CharField(max_length=30, blank=True, default="", choices=LOST_REASON_CHOICES)
