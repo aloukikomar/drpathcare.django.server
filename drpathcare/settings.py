@@ -266,6 +266,18 @@ LOCATION_LINK_AUTOSEND = _env_bool("LOCATION_LINK_AUTOSEND")
 # Key for the stored (encrypted) link tokens. Empty = derived from SECRET_KEY.
 LOCATION_LINK_KEY = (os.getenv("LOCATION_LINK_KEY") or "").strip()
 
+# Website home-page "What our patients say" (content_management/google_reviews.py).
+# "static" = content_management/data/google_reviews.json (no Google calls, zero
+# cost). "places" = live Places API, billed per call: only if the client agrees.
+GOOGLE_REVIEWS_SOURCE = (os.getenv("GOOGLE_REVIEWS_SOURCE") or "static").strip().lower()
+# Place = the E-113 Sector 6 listing the footer's "Review us" link points at.
+GOOGLE_REVIEWS_PLACE_ID = (os.getenv("GOOGLE_REVIEWS_PLACE_ID") or "ChIJMycYgLc4FocRW0MhxmU9u0Q").strip()
+GOOGLE_REVIEWS_MIN_RATING = int(os.getenv("GOOGLE_REVIEWS_MIN_RATING") or 4)
+# Google's terms expressly allow caching place IDs only: 0 = fetch per request.
+GOOGLE_REVIEWS_CACHE_SECONDS = int(os.getenv("GOOGLE_REVIEWS_CACHE_SECONDS") or 0)
+# Max billed Google calls per day (IST); past it the section hides. 0 = off.
+GOOGLE_REVIEWS_DAILY_CAP = int(os.getenv("GOOGLE_REVIEWS_DAILY_CAP") or 300)
+
 
 # Password validation
 # https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators
@@ -368,6 +380,8 @@ REST_FRAMEWORK = {
         "loclink_proxy_token": "40/min",
         "loclink_proxy_token_day": "150/day",
         "loclink_proxy_ip": "120/min",
+        # Website home-page Google reviews (content_management/google_reviews.py).
+        "google_reviews_ip": "20/hour",
     },
 }
 

@@ -1,0 +1,69 @@
+{
+  "_note": "Snapshot of our own Google reviews (4+ with text), newest first, taken 2027-01-02 via Places API (Google returns at most 10 distinct). Replace with the Google Takeout export (top 20), then the Business Profile API daily sync once support case 6-5647000042526 is approved. rating/count = Google's figures for the E-113 Sector 6 listing on 2027-01-02.",
+  "rating": 4.6,
+  "count": 1033,
+  "reviews_url": "https://search.google.com/local/reviews?placeid=ChIJMycYgLc4FocRW0MhxmU9u0Q",
+  "write_review_url": "https://g.page/r/CVtDIcZlPbtEEBM/review",
+  "reviews": [
+    {
+      "id": "Ci9DQUlRQUNvZENodHljRjlvT2psb1dYVlNTelZ3ZFdOU2NVVjRWVVZzTlU5MWEzYxAB",
+      "rating": 5,
+      "text": "I have very good experience at DrPathcare. A fruitful advice from Dietician Ankita Pujahari. She made an excellent diatecian chart and advised a balanced food chart for prevention of high blood sugar and cholesterol control. She explained everything in a very lucid manner. Thank you Dietician Ankita and Dr.Pathcare for your wonderful service to clients.",
+      "author": "JITENDRA DAS",
+      "author_url": "https://www.google.com/maps/contrib/105953344268595934060/reviews",
+      "author_photo": "https://lh3.googleusercontent.com/a-/ALV-UjUmPQB74vcYKWPE5CM1TwKnzJ9nZTVzQsgscj96ZNfuraZxZLG0_w=s128-c0x00000000-cc-rp-mo-ba2",
+      "date": "2026-07-28",
+      "url": "https://www.google.com/maps/reviews/data=!4m6!14m5!1m4!2m3!1sCi9DQUlRQUNvZENodHljRjlvT2psb1dYVlNTelZ3ZFdOU2NVVjRWVVZzTlU5MWEzYxAB!2m1!1s0x871638b780182733:0x44bb3d65c621435b"
+    },
+    {
+      "id": "Ci9DQUlRQUNvZENodHljRjlvT2xGVk5VOVRjVll5WWpaMVp6azNWbVJ1VjNsT1VHYxAB",
+      "rating": 5,
+      "text": "Detailed consultation on reports was given and diet plan was suggested for faster recovery and healthy lifestyle. Diet plan shared was budget friendly and easy to be followed.",
+      "author": "rjrocket singh",
+      "author_url": "https://www.google.com/maps/contrib/113816040201516416737/reviews",
+      "author_photo": "https://lh3.googleusercontent.com/a/ACg8ocLr_RIlj8qOS5SFaASyGJb99fx6UvIQuVZ27LDFEPO4LZs7gQ=s128-c0x00000000-cc-rp-mo",
+      "date": "2026-07-14",
+      "url": "https://www.google.com/maps/reviews/data=!4m6!14m5!1m4!2m3!1sCi9DQUlRQUNvZENodHljRjlvT2xGVk5VOVRjVll5WWpaMVp6azNWbVJ1VjNsT1VHYxAB!2m1!1s0x871638b780182733:0x44bb3d65c621435b"
+    },
+    {
+      "id": "Ci9DQUlRQUNvZENodHljRjlvT21abFNXbE1aelZHYzFOdFZXTTVTRVp5WVhwWU5rRRAB",
+      "rating": 5,
+      "text": "Highly appreciated to path care team... Abhishek & Sadiya also Good and detailed packages were offered by.. The team Samples were collected on promised time. the best services was after the reports came. advance tests to be conducted. very good advices shared... and last but not the least came as reports and shared diet plan accordingly... she is truly the best dt... loved her sincere advise to my reports .Dr Path care is giving excellent services right from the time of offering packages to post reports advice. very satisfied Highly Recommended everyone",
+      "author": "sadiya rajput",
+      "author_url": "https://www.google.com/maps/contrib/111775416962505191885/reviews",
+      "author_photo": "https://lh3.googleusercontent.com/a-/ALV-UjWz0VhpfRknCsUcXk34Lon_-m76FXX_PzHs6u4XD4RKg16yulwfSg=s128-c0x00000000-cc-rp-mo",
+      "date": "2026-07-11",
+      "url": "https://www.google.com/maps/reviews/data=!4m6!14m5!1m4!2m3!1sCi9DQUlRQUNvZENodHljRjlvT21abFNXbE1aelZHYzFOdFZXTTVTRVp5WVhwWU5rRRAB!2m1!1s0x871638b780182733:0x44bb3d65c621435b"
+    },
+    {
+      "id": "Ci9DQUlRQUNvZENodHljRjlvT25WZloxSkpVMjlOZDJSVVZFOXdZalZFYnpRd1QzYxAB",
+      "rating": 5,
+      "text": "My experience with Dr Path Lab has been very good. Best thing is about their post test results consultant feedback followed by Detailed dietician advice .\nIt is very effective.\nDr Preeti their dietician and Dr Hema Physician ar excellent\nPls go for it",
+      "author": "Suman Nayak",
+      "author_url": "https://www.google.com/maps/contrib/108148316964056711674/reviews",
+      "author_photo": "https://lh3.googleusercontent.com/a-/ALV-UjW9b6Zyi7oHLAz4ywavI9CVpZBL6ldZ6K6xC4kS812vF6nYsdL0DA=s128-c0x00000000-cc-rp-mo",
+      "date": "2026-06-17",
+      "url": "https://www.google.com/maps/reviews/data=!4m6!14m5!1m4!2m3!1sCi9DQUlRQUNvZENodHljRjlvT25WZloxSkpVMjlOZDJSVVZFOXdZalZFYnpRd1QzYxAB!2m1!1s0x871638b780182733:0x44bb3d65c621435b"
+    },
+    {
+      "id": "Ci9DQUlRQUNvZENodHljRjlvT2pJNGNDMXlhREJmYUdSc2JXNHdlamd5Tldwb2JtYxAB",
+      "rating": 5,
+      "text": "इस लैब में जांच होने के बाद मेरे को सेटिस्फाइड हूं उनका डायट प्लान भी अच्छा लगा",
+      "author": "Dinesh Patel",
+      "author_url": "https://www.google.com/maps/contrib/115599259464493000657/reviews",
+      "author_photo": "https://lh3.googleusercontent.com/a/ACg8ocLm__-VygIWoMjNaTJg0C_mQA2r4g97D9t_8tTFUmsjXnZNYIA=s128-c0x00000000-cc-rp-mo",
+      "date": "2026-04-09",
+      "url": "https://www.google.com/maps/reviews/data=!4m6!14m5!1m4!2m3!1sCi9DQUlRQUNvZENodHljRjlvT2pJNGNDMXlhREJmYUdSc2JXNHdlamd5Tldwb2JtYxAB!2m1!1s0x871638b780182733:0x44bb3d65c621435b"
+    },
+    {
+      "id": "Ci9DQUlRQUNvZENodHljRjlvT2xGMWJVOTNibVpJZVZGc1VXNHhjVmRYZVdjMFpFRRAB",
+      "rating": 5,
+      "text": "डॉ. पैथ केयर लैब की सेवाओं से मैं बहुत संतुष्ट हूँ। रक्त का नमूना घर पर ही आसानी से और समय पर लिया गया। स्टाफ का व्यवहार बहुत अच्छा और पेशेवर था। डॉ. टीम को विशेष धन्यवाद, जिन्होंने रिपोर्ट स्पष्ट रूप से प्रस्तुत की और बेहतरीन सलाह दी। निःशुल्क परामर्श और आहार योजना बहुत उपयोगी साबित हुई। मैं इसकी पुरजोर अनुशंसा करता हूँ!",
+      "author": "ramma shar",
+      "author_url": "https://www.google.com/maps/contrib/114528294268826339917/reviews",
+      "author_photo": "https://lh3.googleusercontent.com/a-/ALV-UjXgaR6-Njnj50CPcVnMioQUm9E7OneMNNHxta7ZCosVwtB1kAY=s128-c0x00000000-cc-rp-mo",
+      "date": "2025-12-27",
+      "url": "https://www.google.com/maps/reviews/data=!4m6!14m5!1m4!2m3!1sCi9DQUlRQUNvZENodHljRjlvT2xGMWJVOTNibVpJZVZGc1VXNHhjVmRYZVdjMFpFRRAB!2m1!1s0x871638b780182733:0x44bb3d65c621435b"
+    }
+  ]
+}
