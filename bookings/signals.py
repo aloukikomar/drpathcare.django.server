@@ -212,3 +212,28 @@ def post_save_phlebo_became_today(sender, instance: Booking, created, **kwargs):
         return
     from bookings.services.phlebo_nudges import booking_saved
     booking_saved(instance)
+
+
+# ============================================================
+# "Ask geolocation": email the customer a location link when a booking is
+# created on an address without a pin (PLAN_ask_geolocation.md A1-9).
+# Behind LOCATION_LINK_AUTOSEND; after commit, in the background; never
+# affects booking creation.
+# ============================================================
+@receiver(post_save, sender=Booking, dispatch_uid="location_link_autosend")
+def post_save_location_link_autosend(sender, instance: Booking, created, **kwargs):
+    if not created:
+        return
+    from django.conf import settings
+    if not getattr(settings, "LOCATION_LINK_AUTOSEND", False):
+        return
+    booking_id = instance.pk
+
+    def _send():
+        try:
+            from users.services.location_links import auto_send_for_booking
+            auto_send_for_booking(booking_id)
+        except Exception:
+            logger.exception("location link auto-send failed booking=%s", booking_id)
+
+    transaction.on_commit(lambda: _dispatch_after_commit(_send))

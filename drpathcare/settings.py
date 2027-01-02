@@ -257,6 +257,15 @@ PHLEBO_CONSENT_VERSION = (os.getenv("PHLEBO_CONSENT_VERSION") or "2026-12-v1").s
 # Lowest app versionCode that can share location ("App outdated" below it).
 PHLEBO_MIN_APP_VERSION = int(os.getenv("PHLEBO_MIN_APP_VERSION") or 26)
 
+# "Ask geolocation" customer links (PLAN_ask_geolocation.md). The page lives
+# on the website: {PUBLIC_SITE_URL}/location/<token>.
+PUBLIC_SITE_URL = (os.getenv("PUBLIC_SITE_URL") or "https://drpathcare.com").strip().rstrip("/")
+# Email a link automatically when a booking is created on an unpinned
+# address (default off; turned on at deploy).
+LOCATION_LINK_AUTOSEND = _env_bool("LOCATION_LINK_AUTOSEND")
+# Key for the stored (encrypted) link tokens. Empty = derived from SECRET_KEY.
+LOCATION_LINK_KEY = (os.getenv("LOCATION_LINK_KEY") or "").strip()
+
 
 # Password validation
 # https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators
@@ -350,6 +359,15 @@ REST_FRAMEWORK = {
         # Phlebo location uploads: burst 3 per 10 s, 6 per minute.
         "phlebo_upload_burst": "3/10s",
         "phlebo_upload": "6/min",
+        # Ask-geolocation links (users/apis/location_links.py). Public
+        # routes: per IP and per link token; staff create: per user.
+        "loclink_create": "20/min",
+        "loclink_view_ip": "30/min",
+        "loclink_submit_token": "20/hour",
+        "loclink_submit_ip": "30/hour",
+        "loclink_proxy_token": "40/min",
+        "loclink_proxy_token_day": "150/day",
+        "loclink_proxy_ip": "120/min",
     },
 }
 

@@ -14,7 +14,8 @@ def send_templated_email(
     subject: str,
     template_name: str,
     context: dict,
-    related_object=None
+    related_object=None,
+    log_message=None,
 ) -> Notification:
     """
     Sends a templated HTML email and logs it in Notification table.
@@ -25,6 +26,8 @@ def send_templated_email(
         template_name (str): Path to HTML template (e.g. "emails/booking_confirmation.html")
         context (dict): Context for rendering template
         related_object (Model, optional): Related model instance (Booking, Payment, etc.)
+        log_message (str, optional): Stored in Notification.message instead of
+            the email text (for emails that carry a secret link).
 
     Returns:
         Notification: The created Notification object
@@ -65,7 +68,7 @@ def send_templated_email(
         recipient=user,
         notification_type="email",
         subject=subject,
-        message=text_content,
+        message=text_content if log_message is None else log_message,
         status=status,
         error_message=error_message,
         content_type=ContentType.objects.get_for_model(related_object) if related_object else None,

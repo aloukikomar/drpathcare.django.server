@@ -28,7 +28,7 @@ from rest_framework.throttling import UserRateThrottle
 from rest_framework.views import APIView
 
 from bookings.services import phlebo_tracking as pt
-from bookings.utils.dates import parse_request_date, today_ist
+from bookings.utils.dates import IST, parse_request_date, today_ist
 from users.permissions import IsAdminRole, IsStaffUser, is_admin_user
 from users.utils import mask_mobile, should_mask_mobile_for
 
@@ -345,6 +345,11 @@ class BookingMapView(APIView):
             "id": addr.id,
             "line1": addr.line1 or "",
             "line2": addr.line2 or "",
+            "landmark": addr.landmark or "",
+            "customer_link_updated_at": (
+                addr.customer_link_updated_at.astimezone(IST).isoformat()
+                if addr.customer_link_updated_at else None
+            ),
             "pincode": loc.pincode if loc else None,
             "city": loc.city if loc else None,
             "state": loc.state if loc else None,

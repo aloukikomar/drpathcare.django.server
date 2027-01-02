@@ -48,6 +48,12 @@ class Address(models.Model):
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
     )
+    # Ask-geolocation link (PLAN_ask_geolocation.md A2). Both have a DB
+    # default / are nullable, so older code can still insert addresses.
+    landmark = models.CharField(max_length=150, blank=True, default="", db_default="")
+    # Last time the customer saved this address through a location link
+    # (read-only; written by users.services.location_links).
+    customer_link_updated_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         constraints = [
@@ -80,6 +86,8 @@ class AddressGeoEvent(models.Model):
         ("replace", "Replaced"),
         ("stale", "Address changed after the pin was saved"),
         ("clear", "Removed (Admin)"),
+        # The customer kept the saved pin on the location-link page.
+        ("confirm", "Confirmed by customer"),
     ]
 
     address = models.ForeignKey(Address, on_delete=models.CASCADE, related_name="geo_events")

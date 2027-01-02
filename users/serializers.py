@@ -379,6 +379,8 @@ class AddressSerializer(serializers.ModelSerializer):
             # Set by AddressViewSet.perform_create on staff routes; never shown.
             "created_by", "geo_place_id",
         ]
+        # Written only by the customer location link (users.services.location_links).
+        read_only_fields = ["customer_link_updated_at"]
         list_serializer_class = AddressListSerializer
 
 

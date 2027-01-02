@@ -168,3 +168,48 @@ class LocationAdmin(admin.ModelAdmin):
     list_display = ("pincode", "city", "state", "country")
     search_fields = ("pincode", "city", "state", "country")
     ordering = ("city", "state")
+
+
+# -----------------------------
+# Ask-geolocation links (read-only; PLAN_ask_geolocation.md A2). The token
+# is never shown (only its hash exists in clear).
+# -----------------------------
+from .models import AddressLinkSubmission, AddressLocationLink  # noqa: E402
+
+
+class _ReadOnlyAdmin(admin.ModelAdmin):
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+class AddressLinkSubmissionInline(admin.TabularInline):
+    model = AddressLinkSubmission
+    extra = 0
+    can_delete = False
+    fields = ("submitted_at", "pin_choice", "pin_method", "changed", "old", "new", "notified_at")
+    readonly_fields = fields
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(AddressLocationLink)
+class AddressLocationLinkAdmin(_ReadOnlyAdmin):
+    list_display = ("id", "address", "booking", "context", "origin", "created_by", "created_at",
+                    "revoked_at", "email_status", "open_count", "submit_count")
+    list_filter = ("origin", "context", "email_status")
+    exclude = ("token_hash", "secret_nonce")
+    raw_id_fields = ("address", "booking", "created_by")
+    inlines = [AddressLinkSubmissionInline]
+
+
+@admin.register(AddressLinkSubmission)
+class AddressLinkSubmissionAdmin(_ReadOnlyAdmin):
+    list_display = ("id", "link", "submitted_at", "pin_choice", "pin_method", "notified_at")
+    raw_id_fields = ("link",)

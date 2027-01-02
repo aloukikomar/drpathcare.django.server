@@ -71,12 +71,46 @@ def _customer_address(booking, address_id):
     return address
 
 
+def notify_phlebo_address_changed(booking, *, reset_visit=True):
+    """
+    The visit address (or its pin) changed. Shared by the booking address
+    change and the customer location link (PLAN_ask_geolocation.md A1-7):
+    - today's phlebo arrival detection restarts at the new pin;
+    - the assigned phlebo gets "Address updated" (after commit) when the
+      booking is at phlebo stage and the visit is today.
+    """
+    from bookings.models import PhleboVisit
+
+    if reset_visit:
+        PhleboVisit.objects.filter(booking=booking, date=today_ist()).delete()
+    if booking.status != "phlebo" or booking.scheduled_date != today_ist():
+        return
+    phlebo_ids = list(booking.assigned_users.filter(role__name="Phlebo").values_list("id", flat=True))
+    if not phlebo_ids:
+        return
+    ref, bid = booking.ref_id, str(booking.id)
+
+    def push():
+        try:
+            from notifications.utils.push_service import send_expo_push_notification
+            send_expo_push_notification(
+                user_ids=phlebo_ids,
+                title="Address updated",
+                body=f"Address updated for {ref}. Open the booking for the new location.",
+                extra_data={"booking_id": bid, "kind": "address_change"},
+            )
+        except Exception:
+            log.exception("address change push failed")
+
+    transaction.on_commit(push)
+
+
 def change_booking_address(booking, address_id, user, remarks="", *, save=True) -> bool:
     """
     Apply the change (inside the caller's transaction). Returns False for a
     no-op. With save=False the caller saves the booking (bulk update).
     """
-    from bookings.models import BookingActionTracker, PhleboVisit
+    from bookings.models import BookingActionTracker
 
     if _is_phlebo(user):  # office staff only (user decision); pin updates are separate
         raise AddressChangeError(403, "not_allowed", PHLEBO_TEXT)
@@ -96,9 +130,6 @@ def change_booking_address(booking, address_id, user, remarks="", *, save=True) 
     if save:
         booking.save(update_fields=["address", "updated_at"])
 
-    # Arrival detection restarts at the new pin.
-    PhleboVisit.objects.filter(booking=booking, date=today_ist()).delete()
-
     notes = "Visit address changed"
     if old_pin != new_pin and (old_pin or new_pin):
         notes += f" (pincode {old_pin or '-'} → {new_pin or '-'})"
@@ -107,22 +138,5 @@ def change_booking_address(booking, address_id, user, remarks="", *, save=True) 
         notes += f": {remarks}"
     BookingActionTracker.objects.create(booking=booking, user=user, action="address_change", notes=notes)
 
-    if booking.status == "phlebo" and booking.scheduled_date == today_ist():
-        phlebo_ids = list(booking.assigned_users.filter(role__name="Phlebo").values_list("id", flat=True))
-        if phlebo_ids:
-            ref, bid = booking.ref_id, str(booking.id)
-
-            def push():
-                try:
-                    from notifications.utils.push_service import send_expo_push_notification
-                    send_expo_push_notification(
-                        user_ids=phlebo_ids,
-                        title="Address updated",
-                        body=f"Address updated for {ref}. Open the booking for the new location.",
-                        extra_data={"booking_id": bid, "kind": "address_change"},
-                    )
-                except Exception:
-                    log.exception("address change push failed")
-
-            transaction.on_commit(push)
+    notify_phlebo_address_changed(booking)
     return True

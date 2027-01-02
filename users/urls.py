@@ -12,6 +12,15 @@ from users.apis.geo import (
     GeoReverseView,
     GeoSearchView,
 )
+from users.apis.location_links import (
+    PUBLIC_GEO_VIEWS,
+    LocationLinkCreateView,
+    LocationLinkStatusView,
+    LocationLinkUpdatesView,
+    PublicLinkPincodeView,
+    PublicLinkSubmitView,
+    PublicLinkView,
+)
 from users.apis import (
     UserViewSet,
     RoleViewSet,
@@ -65,6 +74,19 @@ urlpatterns = [
     path("crm/bookings/<uuid:pk>/geo/", BookingGeoView.as_view(), name="crm-booking-geo"),
     *_geo_helper_urls("crm/", client=False),
     *_geo_helper_urls("client/", client=True),
+
+    # "Ask geolocation" links (PLAN_ask_geolocation.md A4). Before the CRM
+    # router. Public routes take the token in the JSON body, never the URL.
+    path("crm/location-links/", LocationLinkCreateView.as_view(), name="crm-location-link-create"),
+    path("crm/location-links/status/", LocationLinkStatusView.as_view(), name="crm-location-link-status"),
+    path("crm/location-links/updates/", LocationLinkUpdatesView.as_view(), name="crm-location-link-updates"),
+    path("public/location-link/view/", PublicLinkView.as_view(), name="public-location-link-view"),
+    path("public/location-link/submit/", PublicLinkSubmitView.as_view(), name="public-location-link-submit"),
+    path("public/location-link/pincode/", PublicLinkPincodeView.as_view(), name="public-location-link-pincode"),
+    *[
+        path(f"public/location-link/geo/{op}/", view.as_view(), name=f"public-location-link-geo-{op}")
+        for op, view in PUBLIC_GEO_VIEWS.items()
+    ],
 
     # CRM endpoints
     path("crm/", include(crm_router.urls)),

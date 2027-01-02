@@ -1,0 +1,9 @@
+{% extends "emails/base.html" %}
+{% block content %}
+<p>Hi {{ first_name }},</p>
+<p>To help our phlebotomist reach you{% if visit %} for your visit on {{ visit.date_label }}{% if visit.slot %}, {{ visit.slot }}{% endif %}{% endif %}, please check your address and set your location on the map.</p>
+<p><a class="btn" href="{{ url }}" rel="noreferrer noopener">Check my address</a></p>
+<p>No login needed. You can use this link again to make changes until your visit.<br>
+If you didn't expect this email, you can ignore it.</p>
+<p>DrPathCare</p>
+{% endblock %}
